@@ -13,4 +13,5 @@ Zelu is licensed under the MIT License (`LICENSE`). It integrates or bundles the
 - Scope: Unmodified upstream proxy core executed as an external sidecar process (desktop & server) or standalone native engine library (Android). Zelu does not modify upstream mihomo source code; build scripts fetch verified upstream releases by pinned version and SHA-256 checksum.
 
 ## Built-in Rule Data
-- Upstream rule baselines (GeoIP / GeoSite / domain lists) follow their respective open-source licenses (such as CC-BY-SA-4.0 / GPL-3.0 / MIT depending on the packaged dataset) and are documented alongside each bundled ruleset manifest.
+- Source: [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/tree/8b7549438a0fcd7d7c925b1d7fc0351402774eb6/geo), GPL-3.0 ([license](https://github.com/MetaCubeX/meta-rules-dat/blob/master/LICENSE)).
+- Unmodified MRS data: geosite/private, geosite/cn, geosite/geolocation-!cn, geoip/private and geoip/cn. The fetch-rules scripts pin the baseline commit and SHA-256 digests. Runtime updates use the upstream meta branch.

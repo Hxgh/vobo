@@ -42,11 +42,13 @@ struct Parts {
     nodes: Vec<Value>,
     rules: Vec<String>,
     probes: Vec<Probe>,
+    access: Option<(Vec<String>, Option<Auth>)>,
 }
 pub struct Compiler {
     seed: Uuid,
     root: std::path::PathBuf,
     pub topology: Topology,
+    pub(crate) rule_dir: Option<std::path::PathBuf>,
 }
 fn check(
     ports: &mut BTreeSet<u16>,
@@ -54,14 +56,20 @@ fn check(
     port: u16,
     lan: bool,
     auth: Option<&Auth>,
+    allowed: &[String],
 ) -> Result<()> {
     ensure!(port > 0 && ports.insert(port), "port conflict");
     ensure!(
         lan || host.parse::<IpAddr>()?.is_loopback(),
         "external binding requires LAN"
     );
-    host.parse::<IpAddr>()?;
-    ensure!(!lan || auth.is_some(), "LAN authentication required");
+    for cidr in allowed {
+        cidr.parse::<ipnet::IpNet>()?;
+    }
+    ensure!(
+        host.parse::<IpAddr>()?.is_loopback() || auth.is_some() || !allowed.is_empty(),
+        "LAN authentication or whitelist required"
+    );
     if let Some(a) = auth {
         ensure!(
             !a.username.trim().is_empty()
@@ -106,6 +114,7 @@ impl Compiler {
             seed: Uuid::new_v4(),
             root: root.into(),
             topology,
+            rule_dir: None,
         }
     }
     fn token(&self, key: &str) -> String {
@@ -131,7 +140,22 @@ impl Compiler {
                 l["port"].as_u64().unwrap() as u16,
             ));
         }
-        let config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false,"listeners":p.listeners,"proxy-groups":p.groups,"proxies":p.nodes,"rules":p.rules,"find-process-mode":"off","geo-auto-update":false});
+        let mut config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false,"listeners":p.listeners,"proxy-groups":p.groups,"proxies":p.nodes,"rules":p.rules,"find-process-mode":"off","geo-auto-update":false});
+        config["skip-auth-prefixes"] = json!([]);
+        if let Some((mut ips, auth)) = p.access {
+            config["allow-lan"] = json!(true);
+            if !ips.is_empty() {
+                ips.extend(["127.0.0.0/8".into(), "::1/128".into()]);
+                config["lan-allowed-ips"] = json!(ips);
+            }
+            if let Some(a) = auth {
+                config["authentication"] = json!([format!("{}:{}", a.username, a.password)]);
+            }
+        }
+        if id == "default" && p.rules.iter().any(|r| r.starts_with("RULE-SET,")) {
+            config["rule-providers"] =
+                rules::providers(self.rule_dir.as_deref().context("missing rule directory")?)?;
+        }
         Ok(ChannelUnit {
             id: id.into(),
             yaml: serde_yaml_ng::to_string(&config)?,
@@ -156,6 +180,7 @@ impl Compiler {
             d.port,
             d.allow_lan,
             d.auth.as_ref(),
+            &d.allowed_ips,
         )?;
         let mut ids = BTreeSet::new();
         for ch in &c.residential_channels {
@@ -175,6 +200,7 @@ impl Compiler {
                 ch.port,
                 ch.allow_lan,
                 ch.auth.as_ref(),
+                &ch.allowed_ips,
             )?;
             ensure!(
                 (1..=16).contains(&ch.top_k_candidates) && ch.ip_check_interval_secs > 0,
@@ -183,17 +209,24 @@ impl Compiler {
         }
         ensure!(c.policy.latency_thresholds_ms.is_sorted(), "unsorted tiers");
         let mut main = Parts {
-            rules: rules::compile(c, single)?,
+            rules: rules::table(c, single, d.enabled && self.rule_dir.is_some())?,
             ..Default::default()
         };
         let mut units = vec![];
         if d.enabled {
+            if !d.listen_host.parse::<IpAddr>()?.is_loopback() {
+                main.access = Some((d.allowed_ips.clone(), d.auth.clone()));
+            }
             // No forced proxy in rule mode: it would bypass the custom routing table.
             main.listeners.push(listener(
                 "main",
                 &d.listen_host,
                 d.port,
-                d.auth.as_ref(),
+                if main.access.is_some() {
+                    None
+                } else {
+                    d.auth.as_ref()
+                },
                 match d.mode {
                     Mode::Smart => None,
                     Mode::Global => Some("default"),
@@ -234,11 +267,19 @@ impl Compiler {
                 rules: vec![format!("MATCH,{data}")],
                 ..Default::default()
             };
+            // v1.19.35 only filters sources when mixed inherits the global auth store.
+            if !ch.listen_host.parse::<IpAddr>()?.is_loopback() {
+                part.access = Some((ch.allowed_ips.clone(), ch.auth.clone()));
+            }
             part.listeners.push(listener(
                 &data,
                 &ch.listen_host,
                 ch.port,
-                ch.auth.as_ref(),
+                if part.access.is_some() {
+                    None
+                } else {
+                    ch.auth.as_ref()
+                },
                 Some(&data),
             ));
             part.listeners.push(listener(
@@ -303,6 +344,14 @@ impl Compiler {
                 interval: ch.ip_check_interval_secs,
             });
             if single {
+                // Single-instance Android has one process-wide ACL and authentication store.
+                if let Some(access) = part.access {
+                    ensure!(
+                        main.access.as_ref().is_none_or(|a| a == &access),
+                        "single instance requires identical LAN policies"
+                    );
+                    main.access = Some(access);
+                }
                 main.listeners.extend(part.listeners);
                 main.groups.extend(part.groups);
                 main.nodes.extend(part.nodes);
@@ -330,6 +379,19 @@ impl Compiler {
         if d.enabled || sampler || single && !main.probes.is_empty() {
             for n in shared.values() {
                 main.nodes.push(node(n, &n.id)?);
+            }
+            if main.access.as_ref().is_some_and(|(_, a)| a.is_some()) {
+                for l in &mut main.listeners {
+                    if l["listen"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<IpAddr>()?
+                        .is_loopback()
+                        && l["users"].is_null()
+                    {
+                        l["users"] = json!([]);
+                    }
+                }
             }
             units.insert(0, self.render("default", main)?);
         }

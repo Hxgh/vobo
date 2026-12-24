@@ -20,7 +20,10 @@ fn now() -> u64 {
         .as_secs()
 }
 fn client() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // rustls installs the provider selected by crate features unless the host supplied one.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::ClientConfig::builder();
+    }
     reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(8))

@@ -125,3 +125,29 @@ async fn fallback_then_preserve_cache() -> Result<()> {
     assert_eq!(store.load::<CoreConfig>(CONFIG)?, c);
     Ok(())
 }
+#[test]
+fn encrypted_migration_and_authentication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plain = Store::new(dir.path())?;
+    let sealed = Store::encrypted(dir.path(), [1; 32])?;
+    for key in [CONFIG, CACHE, LKG, SELECTED, SYSTEM] {
+        plain.save(key, &"sensitive")?;
+        assert_eq!(sealed.load::<String>(key)?, "sensitive");
+        let path = dir.path().join(key);
+        let first = std::fs::read(&path)?;
+        assert!(!String::from_utf8_lossy(&first).contains("sensitive"));
+        assert!(plain.load::<String>(key).is_err());
+        assert!(
+            Store::encrypted(dir.path(), [2; 32])?
+                .load::<String>(key)
+                .is_err()
+        );
+        sealed.save(key, &"sensitive")?;
+        let mut bytes = std::fs::read(&path)?;
+        assert_ne!(bytes, first);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes)?;
+        assert!(sealed.load::<String>(key).is_err());
+    }
+    Ok(())
+}

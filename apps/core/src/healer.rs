@@ -39,6 +39,15 @@ pub async fn publish(
     window: Duration,
     commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    publish_async(engine, old, new, window, async { commit() }).await
+}
+pub(crate) async fn publish_async(
+    engine: &mut impl EngineAdapter,
+    old: &[ChannelUnit],
+    new: &[ChannelUnit],
+    window: Duration,
+    commit: impl Future<Output = Result<()>>,
+) -> Result<()> {
     let changed: BTreeSet<_> = old
         .iter()
         .filter(|u| !new.contains(u))
@@ -57,7 +66,7 @@ pub async fn publish(
             engine.start(u)?;
             confirm(engine, u, window).await?;
         }
-        commit()
+        commit.await
     }
     .await;
     if let Err(e) = attempt {

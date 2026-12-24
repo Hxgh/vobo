@@ -1,0 +1,28 @@
+services:
+  zelu:
+    environment:
+      ZELU_ORIGIN: https://${ZELU_DOMAIN:?set ZELU_DOMAIN}
+      ZELU_TRUSTED_PROXIES: 192.0.2.2
+      ZELU_TLS_CERT: ""
+      ZELU_TLS_KEY: ""
+    networks: [default, edge]
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [zelu]
+    environment:
+      ZELU_DOMAIN: ${ZELU_DOMAIN:?set ZELU_DOMAIN}
+    networks:
+      edge:
+        ipv4_address: 192.0.2.2
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 192.0.2.0/29
+volumes:
+  certificates:

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>择流 · 管理台</title>
+<link rel="icon" href="/admin/favicon.svg">
+<link rel="stylesheet" href="/admin/ui/base.css">
+<link rel="stylesheet" href="/admin/style.css">
+<script type="module" src="/admin/app.js"></script>
+</head>
+<body>
+<header class="topbar"><strong>择流</strong><span class="muted">管理台</span>
+<nav hidden class="topbar-actions"><span id="user" class="truncate"></span><button id="edit">修改密码</button><button id="logout">退出</button></nav>
+</header>
+<form hidden class="signin" id="login">
+<h1>管理员登录</h1>
+<label>账号<input required name="username" autocomplete="username"></label>
+<label>密码<input required type="password" name="password" autocomplete="current-password"></label>
+<button class="button primary">登录</button>
+</form>
+<main hidden class="card-flow">
+<form hidden class="card" id="password">
+<label>当前密码<input type="password" required name="current" autocomplete="current-password"></label>
+<label>新密码<input type="password" required minlength="12" name="password" autocomplete="new-password" placeholder="至少 12 位"></label>
+<div><button class="button primary">保存密码</button></div>
+</form>
+<section class="channel-row">
+<h1 class="grow" id="state">运行概览</h1>
+<button class="button" id="check">立即自检</button>
+<button class="button primary" id="toggle">启动</button>
+</section>
+<p class="is-warn" id="diagnosis"></p>
+<section class="list-card" id="channels" aria-label="通道"></section>
+<div id="views"></div>
+<footer class="muted" id="versions"></footer>
+</main>
+<p role="status" id="notice"></p>
+</body>
+</html>

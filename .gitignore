@@ -65,3 +65,6 @@ dist-release/
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Verified rule baselines
+*.mrs

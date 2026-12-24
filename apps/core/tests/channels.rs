@@ -228,6 +228,7 @@ async fn runtime_lkg_and_events() -> Result<()> {
     assert!(core.apply(c).await.is_err());
     assert_eq!(before, store.load::<Value>(LKG)?);
     core.stop()?;
+    core.stop()?;
     assert!(core.engine_mut().active.is_empty());
     Ok(())
 }
@@ -254,4 +255,82 @@ fn ordered_diagnostics() {
     assert_eq!(b.next, 2);
     b.fail(2);
     assert_eq!(b.next, 4);
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_sample_does_not_block_commands_or_commit_stale_results() -> Result<()> {
+    use tokio::{io::AsyncReadExt, net::UnixListener, time::timeout};
+    use zelu_core::subscription::{Cache, CacheEntry};
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path())?;
+    let (mut c, mut nodes, _) = fixture();
+    c.residential_channels.clear();
+    nodes.truncate(1);
+    store.save(
+        CACHE,
+        &Cache::from([(
+            "s".into(),
+            CacheEntry {
+                nodes,
+                ..Default::default()
+            },
+        )]),
+    )?;
+    let mut core = ZeluCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+    let mut config = core.subscribe_config();
+    core.apply(c.clone()).await?;
+    config.changed().await?;
+    assert_eq!(&*config.borrow(), core.config());
+    let yaml: Value = serde_yaml_ng::from_str(&core.engine_mut().active["default"])?;
+    let socket = UnixListener::bind(yaml["external-controller-unix"].as_str().unwrap())?;
+    let shared = std::sync::Arc::new(tokio::sync::Mutex::new(core));
+    let job = ZeluCore::schedule(&shared);
+    let (mut stream, _) = timeout(Duration::from_secs(2), socket.accept()).await??;
+    let mut buf = [0; 1024];
+    let n = stream.read(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf[..n]).contains("/delay?"));
+    let stalled = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(stream)
+    });
+    for command in [
+        CoreCommand::Status,
+        CoreCommand::GetConfig,
+        CoreCommand::Check,
+    ] {
+        timeout(Duration::from_millis(100), async {
+            shared.lock().await.execute(command).await
+        })
+        .await??;
+    }
+    c.default_channel.enabled = false;
+    shared.lock().await.apply(c).await?;
+    stalled.await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!shared.lock().await.status().default_channel.running);
+    assert!(!dir.path().join(SELECTED).exists());
+    job.abort();
+    Ok(())
+}
+#[test]
+fn acl_is_per_process_and_validated() -> Result<()> {
+    let (mut c, n, s) = fixture();
+    let mut compiler = compiler();
+    c.default_channel.listen_host = "0.0.0.0".into();
+    c.default_channel.allow_lan = true;
+    c.default_channel.allowed_ips = vec!["192.0.2.0/24".into()];
+    let ch = &mut c.residential_channels[0];
+    ch.listen_host = "0.0.0.0".into();
+    ch.allow_lan = true;
+    ch.allowed_ips = vec!["203.0.113.0/24".into()];
+    let units = compiler.compile(&c, &n, &s)?;
+    assert!(units[0].yaml.contains("192.0.2.0/24"));
+    assert!(units[1].yaml.contains("203.0.113.0/24"));
+    compiler.topology = Topology::SingleInstance;
+    assert!(compiler.compile(&c, &n, &s).is_err());
+    c.default_channel.allowed_ips = c.residential_channels[0].allowed_ips.clone();
+    assert!(compiler.compile(&c, &n, &s).is_ok());
+    c.default_channel.allowed_ips = vec!["invalid".into()];
+    assert!(compiler.compile(&c, &n, &s).is_err());
+    Ok(())
 }

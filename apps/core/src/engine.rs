@@ -1,7 +1,8 @@
-use crate::{compiler::ChannelUnit, controller::Controller, store::atomic};
+use crate::{compiler::ChannelUnit, controller::Controller};
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -15,6 +16,19 @@ pub trait EngineAdapter: Send {
         async move {
             if !self.is_alive(&u.id) || Controller::from(u).version().await.is_err() {
                 return false;
+            }
+            // mihomo -t checks configuration syntax, not provider initialization.
+            if u.yaml.contains("rule-providers:") {
+                let Ok(data) = Controller::from(u).rule_providers().await else {
+                    return false;
+                };
+                if !crate::rules::SETS.iter().all(|name| {
+                    data["providers"][name]["ruleCount"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+                }) {
+                    return false;
+                }
             }
             for addr in &u.sockets {
                 if tokio::net::TcpStream::connect(addr).await.is_err() {
@@ -38,19 +52,33 @@ impl SubprocessEngine {
             children: BTreeMap::new(),
         }
     }
-    fn command(&self, dir: &Path, u: &ChannelUnit) -> Result<Command> {
+    fn spawn(&self, dir: &Path, u: &ChannelUnit, validate: bool) -> Result<Child> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join("config.yaml");
-        atomic(&path, u.yaml.as_bytes())?;
+        // Never persist rendered credentials or expose them in the command line.
+        let cfg: serde_json::Value = serde_yaml_ng::from_str(&u.yaml)?;
         let mut cmd = Command::new(&self.binary);
+        if let Some(path) = cfg["rule-providers"]["geosite-cn"]["path"]
+            .as_str()
+            .and_then(|p| Path::new(p).parent())
+        {
+            cmd.env("SAFE_PATHS", path);
+        }
+        if validate {
+            cmd.arg("-t");
+        }
         cmd.arg("-d")
             .arg(dir)
             .arg("-f")
-            .arg(path)
-            .stdin(Stdio::null())
+            .arg("-")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        Ok(cmd)
+        let mut child = cmd.spawn()?;
+        if let Err(e) = child.stdin.take().unwrap().write_all(u.yaml.as_bytes()) {
+            let _ = terminate(&mut child);
+            return Err(e.into());
+        }
+        Ok(child)
     }
 }
 fn terminate(child: &mut Child) -> Result<()> {
@@ -78,7 +106,7 @@ fn terminate(child: &mut Child) -> Result<()> {
 impl EngineAdapter for SubprocessEngine {
     fn validate(&mut self, u: &ChannelUnit) -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut process = self.command(tmp.path(), u)?.arg("-t").spawn()?;
+        let mut process = self.spawn(tmp.path(), u, true)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if let Some(status) = process.try_wait()? {
@@ -96,7 +124,7 @@ impl EngineAdapter for SubprocessEngine {
         for addr in &u.sockets {
             drop(std::net::TcpListener::bind(addr)?);
         }
-        let child = self.command(&self.home.join(&u.id), u)?.spawn()?;
+        let child = self.spawn(&self.home.join(&u.id), u, false)?;
         self.children.insert(u.id.clone(), child);
         Ok(())
     }

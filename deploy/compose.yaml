@@ -1,0 +1,33 @@
+services:
+  zelu:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    image: zelu-server:local
+    restart: unless-stopped
+    stop_grace_period: 60s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: ../.env
+    environment:
+      ZELU_STATE_DIR: /var/lib/zelu
+      ZELU_RUNTIME_DIR: /run/zelu
+      ZELU_LISTEN: 0.0.0.0:8080
+      TMPDIR: /run/zelu
+    ports:
+      - "127.0.0.1:8080:8080"
+    # 按需在通道配置中启用局域网监听并设置认证或来源白名单。
+    # expose: ["7890", "7898"]
+    volumes:
+      - zelu-state:/var/lib/zelu
+      # - ./secrets:/run/secrets:ro
+    tmpfs:
+      - /run/zelu:uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$${ZELU_TLS_CERT}" ]; then curl --noproxy "*" -kfsS https://127.0.0.1:8080/healthz; else curl --noproxy "*" -fsS http://127.0.0.1:8080/healthz; fi'
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  zelu-state:

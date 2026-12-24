@@ -68,7 +68,17 @@ pub async fn verify(
     p: &Probe,
     old: Option<&str>,
 ) -> Result<(ChannelStatus, Option<DiagnosticLayer>, Option<String>)> {
-    let group = rules::data(&p.id);
+    let result = evaluate(path, p, old).await?;
+    path.select(&rules::data(&p.id), result.2.as_deref().unwrap_or("REJECT"))
+        .await?;
+    Ok(result)
+}
+/// Only the probe group may change before the scheduler checks its generation.
+pub(crate) async fn evaluate(
+    path: &impl ProbePath,
+    p: &Probe,
+    old: Option<&str>,
+) -> Result<(ChannelStatus, Option<DiagnosticLayer>, Option<String>)> {
     let probe = format!("probe-{}", p.id);
     let mut status = ChannelStatus {
         id: p.id.clone(),
@@ -94,12 +104,10 @@ pub async fn verify(
                 }
             }
             Ok((_, ip, _)) => {
-                path.select(&group, "REJECT").await?;
                 status.exit_ip = Some(ip);
                 return Ok((status, Some(DiagnosticLayer::IpDrift), None));
             }
             Err(_) => {
-                path.select(&group, "REJECT").await?;
                 issue = DiagnosticLayer::Residential;
                 if old == Some(name) {
                     return Ok((status, Some(issue), None));
@@ -108,11 +116,9 @@ pub async fn verify(
         }
     }
     if let Some(name) = best {
-        path.select(&group, &name).await?;
         status.locked = false;
         Ok((status, None, Some(name)))
     } else {
-        path.select(&group, "REJECT").await?;
         Ok((status, Some(issue), None))
     }
 }

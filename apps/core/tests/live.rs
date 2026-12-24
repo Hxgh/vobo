@@ -36,6 +36,10 @@ async fn upstream_cold_start() -> Result<()> {
     for t in [Topology::SingleInstance, Topology::MultiProcess] {
         let units = Compiler::new(tmp.path(), t).compile(&c, &[], &Default::default())?;
         for u in &units {
+            if u.id != "default" {
+                assert!(!u.yaml.contains("rule-providers"));
+                assert!(u.yaml.contains("MATCH,data-r"));
+            }
             engine.validate(u)?;
             engine.start(u)?;
             confirm(&mut engine, u, Duration::from_secs(4)).await?;
@@ -69,5 +73,205 @@ async fn upstream_cold_start() -> Result<()> {
             engine.stop(&u.id)?;
         }
     }
+    Ok(())
+}
+#[tokio::test]
+async fn source_acl_and_authentication() -> Result<()> {
+    let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let mut engine = SubprocessEngine::new(binary, tmp.path());
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.default_channel.listen_host = "0.0.0.0".into();
+    c.default_channel.port = port;
+    c.default_channel.allow_lan = true;
+    c.default_channel.auth = Some(Auth {
+        username: "u".into(),
+        password: "p".into(),
+    });
+    c.default_channel.allowed_ips = vec!["192.0.2.0/24".into()];
+    let mut unit = Compiler::new(tmp.path(), Topology::MultiProcess)
+        .compile(&c, &[], &Default::default())?
+        .remove(0);
+    let mut cfg: serde_json::Value = serde_yaml_ng::from_str(&unit.yaml)?;
+    assert_eq!(cfg["skip-auth-prefixes"], serde_json::json!([]));
+    // Bind only loopback; remove its exemption in the second run to exercise rejection.
+    cfg["listeners"][0]["listen"] = serde_json::json!("127.0.0.1");
+    unit.sockets[0].set_ip("127.0.0.1".parse()?);
+    for allow in [true, false] {
+        if !allow {
+            cfg["lan-allowed-ips"] = serde_json::json!(["192.0.2.0/24"]);
+        }
+        unit.yaml = serde_yaml_ng::to_string(&cfg)?;
+        engine.validate(&unit)?;
+        engine.start(&unit)?;
+        confirm(&mut engine, &unit, Duration::from_secs(4)).await?;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let _ = stream
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await;
+        let mut buf = [0; 128];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await?
+            .unwrap_or(0);
+        if allow {
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("407"));
+        } else {
+            assert_eq!(n, 0);
+        }
+        engine.stop("default")?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_mrs_providers() -> Result<()> {
+    use zelu_core::{ZeluCore, store::Store};
+    let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let baseline = if let Some(dir) = std::env::var_os("ZELU_TEST_RULES") {
+        dir.into()
+    } else {
+        let dir = tmp.path().join("fixture");
+        std::fs::create_dir(&dir)?;
+        for (name, behavior, pattern) in [
+            ("geosite-private", "domain", "example.com"),
+            ("geoip-private", "ipcidr", "127.0.0.0/8"),
+        ] {
+            let input = dir.join("input");
+            std::fs::write(&input, format!("{pattern}\n"))?;
+            let file = dir.join(format!("{name}.mrs"));
+            assert!(
+                std::process::Command::new(&binary)
+                    .args(["convert-ruleset", behavior, "text"])
+                    .arg(input)
+                    .arg(&file)
+                    .status()?
+                    .success()
+            );
+            std::fs::copy(&file, dir.join(name.replace("private", "cn") + ".mrs"))?;
+            if behavior == "domain" {
+                std::fs::copy(&file, dir.join("geosite-geolocation-!cn.mrs"))?;
+            }
+        }
+        dir
+    };
+    let runtime = tmp.path().join("run");
+    let engine = SubprocessEngine::new(binary, &runtime);
+    let mut core = ZeluCore::new_with_runtime(
+        Store::new(&state)?,
+        engine,
+        Topology::MultiProcess,
+        &runtime,
+    )?;
+    assert!(core.set_rule_baseline(tmp.path().join("missing")).is_err());
+    core.set_rule_baseline(&baseline)?;
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    core.apply(c.clone()).await?;
+    assert!(!runtime.join("default/config.yaml").exists());
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = target.local_addr()?;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", c.default_channel.port)).await?;
+    stream
+        .write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await?;
+    tokio::time::timeout(Duration::from_secs(3), target.accept()).await??;
+    core.stop()?;
+    Ok(())
+}
+/// Local subscription -> restored selection -> downstream -> upstream -> target.
+/// No system proxy, external speed test or real subscription is involved.
+#[tokio::test]
+async fn local_two_kernel_forwarding() -> Result<()> {
+    use zelu_core::{
+        ZeluCore,
+        selector::Selector,
+        store::{SELECTED, Store},
+    };
+    let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let mut upstream = SubprocessEngine::new(&binary, tmp.path().join("up"));
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.default_channel.mode = Mode::Direct;
+    c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let up = Compiler::new(tmp.path(), Topology::MultiProcess)
+        .compile(&c, &[], &Default::default())?
+        .remove(0);
+    upstream.start(&up)?;
+    confirm(&mut upstream, &up, Duration::from_secs(4)).await?;
+    let body = format!(
+        "proxies:\n - {{name: HK, type: socks5, server: 127.0.0.1, port: {}}}\n",
+        c.default_channel.port
+    );
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    c.subscriptions.push(SubscriptionSource {
+        id: "local".into(),
+        url: format!("http://{}/", source.local_addr()?),
+        ..Default::default()
+    });
+    let feed = tokio::spawn(async move {
+        let (mut s, _) = source.accept().await?;
+        assert!(s.read(&mut [0; 2048]).await? > 0);
+        s.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+    });
+    c.default_channel.mode = Mode::Global;
+    c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let store = Store::encrypted(tmp.path().join("state"), [3; 32])?;
+    let open = || {
+        ZeluCore::new_with_runtime(
+            store.clone(),
+            SubprocessEngine::new(&binary, tmp.path().join("down")),
+            Topology::MultiProcess,
+            tmp.path(),
+        )
+    };
+    let mut core = open()?;
+    core.apply(c.clone()).await?;
+    core.refresh("local").await?;
+    feed.await??;
+    let node = core.nodes()[0].id.clone();
+    let mut selector = Selector::default();
+    selector.current = Some(node.clone());
+    store.save(SELECTED, &selector)?;
+    core.stop()?;
+    let mut core = open()?;
+    core.start().await?;
+    assert_eq!(core.status().default_channel.current_node, Some(node));
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = target.local_addr()?;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", c.default_channel.port)).await?;
+    stream
+        .write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (mut peer, _) = target.accept().await?;
+        assert!(!Controller::from(&up).connections().await?.is_empty());
+        stream.write_all(b"hello").await?;
+        let mut data = [0; 5];
+        peer.read_exact(&mut data).await?;
+        assert_eq!(&data, b"hello");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    core.stop()?;
+    upstream.stop("default")?;
     Ok(())
 }

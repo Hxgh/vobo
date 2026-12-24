@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chacha20poly1305.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -12,6 +13,7 @@ zelu-proto.workspace = true
 base64 = "0.22"
 percent-encoding = "2"
 ipnet = "2"
+ruzstd = "0.8"
 regex.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

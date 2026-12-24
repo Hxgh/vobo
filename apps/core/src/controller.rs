@@ -89,6 +89,9 @@ impl Controller {
     pub async fn version(&self) -> Result<Value> {
         self.request("GET", "/version", Value::Null).await
     }
+    pub(crate) async fn rule_providers(&self) -> Result<Value> {
+        self.request("GET", "/providers/rules", Value::Null).await
+    }
     pub async fn proxies(&self) -> Result<Value> {
         self.request("GET", "/proxies", Value::Null).await
     }

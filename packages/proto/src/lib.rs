@@ -166,14 +166,22 @@ pub struct DefaultChannelConfig {
     pub enabled: bool,
     pub listen_host: String,
     pub allow_lan: bool,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
     pub auth: Option<Auth>,
     pub port: u16,
     pub mode: Mode,
+    /// Zero disables automatic rule updates.
+    #[serde(default = "rule_interval")]
+    pub rule_update_interval_secs: u64,
     pub take_system_proxy: bool,
     pub active_subscription_id: Option<String>,
     pub auto_fallback_subscriptions: bool,
     pub selected_regions: Vec<String>,
     pub empty_region_policy: EmptyRegionPolicy,
+}
+fn rule_interval() -> u64 {
+    86400
 }
 impl Default for DefaultChannelConfig {
     fn default() -> Self {
@@ -181,9 +189,11 @@ impl Default for DefaultChannelConfig {
             enabled: Default::default(),
             listen_host: "127.0.0.1".into(),
             allow_lan: Default::default(),
+            allowed_ips: vec![],
             auth: Default::default(),
             port: 7890,
             mode: Default::default(),
+            rule_update_interval_secs: rule_interval(),
             take_system_proxy: Default::default(),
             active_subscription_id: Default::default(),
             auto_fallback_subscriptions: true,
@@ -198,6 +208,8 @@ pub struct ResidentialChannelConfig {
     pub enabled: bool,
     pub listen_host: String,
     pub allow_lan: bool,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
     pub auth: Option<Auth>,
     pub id: String,
     pub name: String,
@@ -214,6 +226,7 @@ impl Default for ResidentialChannelConfig {
             enabled: Default::default(),
             listen_host: "127.0.0.1".into(),
             allow_lan: Default::default(),
+            allowed_ips: vec![],
             auth: Default::default(),
             id: Default::default(),
             name: Default::default(),
