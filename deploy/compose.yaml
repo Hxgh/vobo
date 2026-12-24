@@ -1,7 +1,7 @@
 services:
   zelu:
     build: { context: .., dockerfile: deploy/Dockerfile }
-    image: zelu-server:local
+    image: ${ZELU_IMAGE:-ghcr.io/hxgh/zelu-server:latest}
     restart: unless-stopped
     stop_grace_period: 60s
     read_only: true

@@ -1,11 +1,39 @@
 # 择流（Zelu）
 
-一套底层同构的智能代理与多独立家宽分发体系。支持 **macOS 15+ (Apple Silicon)**、**Windows 10/11 (x64)**、**Android 13+ (ARM64)** 客户端，以及 **Linux Docker (`amd64` / `arm64`)** 服务端。
+择流为个人设备和自托管网关自动优选订阅节点，支持同时运行多条独立家宽通道；家宽链路校验失败时拒绝转发，不回退到普通代理或直连。
 
-- **无脑自动通道**：贴入订阅即用，内置通用分流规则与自定义规则能力；按订阅实际节点动态生成地区筛选菜单，采用「同梯度保持不动，跨梯度或失效速率优先」的稳态选优策略。
-- **多独立家宽并发分发**：按需同时开启 0~N 条独立家宽通道，端口均可自由配置（内置默认端口可改）；支持直连或两段式完整链路前置跳板，结构化 `fail-closed` 隔离与预期出口 IP 核验，绝不串流普通代理或直连。
-- **端云同构**：桌面、移动端与 Linux Docker 服务端共用同一 Rust 编排自愈核心与极简黑白灰设计系统（`packages/ui`）；服务端内置 Web `/admin/`，可直接承接内网默认代理池与多条家宽专线分发。
+## 服务端部署
 
-详细产品与架构设计见 [`docs/PRODUCT.md`](docs/PRODUCT.md)，工程约定见 [`AGENTS.md`](AGENTS.md)。
+支持 Linux Docker（amd64 / arm64）。在仓库根目录准备配置：
 
-开源协议与第三方许可声明见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+```sh
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env，设置至少 12 位的 ZELU_ADMIN_PASSWORD
+docker compose -f deploy/compose.yaml pull
+docker compose -f deploy/compose.yaml up -d
+```
+
+打开 [管理台](http://127.0.0.1:8080/admin/)，用 `admin` 和初始密码登录。初始化后移除环境密码并重新执行 `up -d`。备份 `zelu-state` 卷及主密钥，存活探针为 `/healthz`。默认镜像为 `ghcr.io/hxgh/zelu-server:latest`，可通过 `ZELU_IMAGE` 指定版本。
+
+远程访问请用 HTTPS。使用 Caddy 时，在 [环境配置](.env.example) 中设置 `ZELU_DOMAIN`，将域名指向服务器并开放 80、443 端口：
+
+```sh
+docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.caddy.yaml up -d
+```
+
+代理端口默认仅监听容器回环地址。供其他容器使用时，在通道设置中开启局域网监听并配置认证或来源白名单。
+
+## 客户端下载与使用
+
+从 [GitHub Releases](https://github.com/Hxgh/zelu/releases/latest) 下载对应安装包，按 `SHA256SUMS.txt` 核对文件：
+
+- macOS 15+（Apple Silicon）：DMG，标有 `unsigned` 的版本未经 Apple 公证。
+- Windows 10/11（x64）：NSIS 安装包（`-setup.exe`）。
+- Android 13+（ARM64）：APK，标有 `debug` 的为调试版。
+
+粘贴订阅地址，确认监听端口后接入。可按地区筛选节点、编辑分流规则，或为每条家宽设置独立端口和预期出口 IP。连接异常时打开「诊断」查看流量、连接与日志。
+
+## 开源协议
+
+择流采用 [MIT](LICENSE) 协议。原版 mihomo（GPL-3.0）在桌面端和服务端作为独立进程运行。第三方组件及规则数据许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

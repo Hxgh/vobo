@@ -192,6 +192,8 @@ async fn origin_assets_and_server_policy() {
         "/admin/",
         "/admin/ui/dom.js",
         "/admin/ui/icons.js",
+        "/admin/ui/workspace.js",
+        "/admin/ui/diagnostics.js",
         "/admin/ui/styles/tokens.css",
         "/admin/app.js",
     ] {
@@ -252,6 +254,25 @@ async fn origin_assets_and_server_policy() {
         .unwrap();
     assert_eq!(response.status(), 400);
     assert!(response.text().await.unwrap().contains("take_system_proxy"));
+    assert_eq!(
+        app.get("/api/ports/suggest", "")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let config = json!({"default_channel":{"enabled":false,"port":7898}});
+    assert_eq!(put().json(&config).send().await.unwrap().status(), 200);
+    let port = app
+        .get("/api/ports/suggest", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<u16>()
+        .await
+        .unwrap();
+    assert!(port > 7898);
     let response = put().json(&"a".repeat(1024 * 1024)).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");

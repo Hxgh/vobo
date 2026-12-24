@@ -5,7 +5,7 @@ $bin='apps/desk/src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe'
 if (!(Test-Path $bin)) {
   & ./scripts/fetch-mihomo.ps1 -Platform windows-amd64 -Output $bin
 }
-bash scripts/fetch-rules.sh --output apps/desk/src-tauri/rules
+& ./scripts/fetch-rules.ps1 -Output apps/desk/src-tauri/rules
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (!$SkipInstall) {
   pnpm -C apps/desk install --frozen-lockfile

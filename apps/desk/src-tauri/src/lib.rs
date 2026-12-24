@@ -1,6 +1,9 @@
 #[cfg(desktop)]
-// Upstream kit still calls ring::default_provider (deprecated in rustls 0.23.48).
-#[allow(deprecated, dead_code)]
+// Upstream kit still calls ring::default_provider (deprecated in rustls 0.23.48),
+// some kit parameters are used only on one desktop platform, and its Windows
+// adapter trips style lints. kit/ is synced from tauri-kit and must not be edited.
+#[allow(deprecated, dead_code, unused_variables)]
+#[allow(clippy::manual_div_ceil, clippy::collapsible_if)]
 mod kit {
     pub mod lifecycle;
     pub mod macos;

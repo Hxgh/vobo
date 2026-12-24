@@ -116,6 +116,7 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/password", post(password))
         .route("/api/status", get(status))
         .route("/api/config", get(config).put(update_config))
+        .route("/api/ports/suggest", get(suggest_port))
         .route("/api/core/start", post(start))
         .route("/api/core/stop", post(stop))
         .route("/api/core/check", post(check))
@@ -259,6 +260,18 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
 }
 async fn config(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.config.borrow().clone())
+}
+async fn suggest_port(State(state): State<AppState>) -> ApiResult<Json<u16>> {
+    let config = state.config.borrow();
+    let mut used = vec![config.default_channel.port];
+    used.extend(config.residential_channels.iter().map(|c| c.port));
+    (7898..=u16::MAX)
+        .find(|port| {
+            !used.contains(port)
+                && std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, *port)).is_ok()
+        })
+        .map(Json)
+        .ok_or(ApiError(StatusCode::CONFLICT, "没有可用端口"))
 }
 async fn update_config(
     State(state): State<AppState>,

@@ -2,11 +2,12 @@
 h1 { font-size: var(--fs-xl); }
 nav { min-width: 0; gap: 16px; }
 nav button { flex: none; }
-.signin { margin-top: 14vh; }
-label { display: grid; gap: 6px; }
-main.card-flow { padding-top: 36px; }
+#login { margin-top: 14vh; }
+#login label, #password label { display: grid; gap: 6px; }
+main.card-flow { width: 100%; margin-block: 0; }
+#views .card-flow { padding: 0; }
+#views .welcome { min-height: 50dvh; }
 #password { padding: 20px; }
-.channel { padding-block: 14px; }
 #notice { text-align: center; color: var(--warn); margin: 16px; }
-#views:empty, #diagnosis:empty { display: none; }
-footer { font-size: var(--fs-sm); }
+#views:empty { display: none; }
+#versions { font-size: var(--fs-sm); }

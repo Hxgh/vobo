@@ -23,7 +23,6 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use zelu_core::{ZeluCore, compiler::Topology, engine::SubprocessEngine, store::Store};
 use zelu_proto::{CoreCommand, CoreConfig, CoreReply, CoreStatus, RunState};
 
-#[cfg(target_os = "macos")]
 pub const ID: &str = "io.zelu.client";
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
