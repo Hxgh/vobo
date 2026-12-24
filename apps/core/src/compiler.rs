@@ -1,0 +1,345 @@
+use crate::{
+    rules,
+    selector::{Samples, Selector, pool},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    path::Path,
+};
+use uuid::Uuid;
+use zelu_proto::*;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Topology {
+    MultiProcess,
+    SingleInstance,
+}
+#[derive(Clone, PartialEq)]
+pub struct Probe {
+    pub id: String,
+    pub port: u16,
+    pub auth: Auth,
+    pub chains: BTreeMap<String, Option<String>>,
+    pub expected: Option<IpAddr>,
+    pub interval: u64,
+}
+#[derive(Clone, PartialEq)]
+pub struct ChannelUnit {
+    pub id: String,
+    pub yaml: String,
+    pub endpoint: String,
+    pub secret: String,
+    pub probes: Vec<Probe>,
+    pub sockets: Vec<std::net::SocketAddr>,
+}
+#[derive(Default)]
+struct Parts {
+    listeners: Vec<Value>,
+    groups: Vec<Value>,
+    nodes: Vec<Value>,
+    rules: Vec<String>,
+    probes: Vec<Probe>,
+}
+pub struct Compiler {
+    seed: Uuid,
+    root: std::path::PathBuf,
+    pub topology: Topology,
+}
+fn check(
+    ports: &mut BTreeSet<u16>,
+    host: &str,
+    port: u16,
+    lan: bool,
+    auth: Option<&Auth>,
+) -> Result<()> {
+    ensure!(port > 0 && ports.insert(port), "port conflict");
+    ensure!(
+        lan || host.parse::<IpAddr>()?.is_loopback(),
+        "external binding requires LAN"
+    );
+    host.parse::<IpAddr>()?;
+    ensure!(!lan || auth.is_some(), "LAN authentication required");
+    if let Some(a) = auth {
+        ensure!(
+            !a.username.trim().is_empty()
+                && !a.password.trim().is_empty()
+                && !a.username.contains(':'),
+            "invalid auth"
+        );
+    }
+    Ok(())
+}
+fn listener(name: &str, host: &str, port: u16, auth: Option<&Auth>, proxy: Option<&str>) -> Value {
+    let mut l = json!({"name":name,"type":"mixed","listen":host,"port":port,"udp":false});
+    if let Some(a) = auth {
+        l["users"] = json!([a]);
+    }
+    if let Some(p) = proxy {
+        l["proxy"] = json!(p);
+    }
+    l
+}
+fn node(n: &ProxyNode, name: &str) -> Result<Value> {
+    let mut v = json!(n.params);
+    ensure!(
+        matches!(
+            n.protocol.as_str(),
+            "http" | "ss" | "socks5" | "vmess" | "vless" | "hysteria2" | "trojan"
+        ),
+        "invalid upstream"
+    );
+    v.as_object_mut().unwrap().remove("dialer-proxy");
+    v["type"] = json!(n.protocol);
+    v["name"] = json!(name);
+    Ok(v)
+}
+fn group(name: &str, items: impl Iterator<Item = String>) -> Value {
+    let choices: Vec<_> = std::iter::once("REJECT".to_string()).chain(items).collect();
+    json!({"name":name,"type":"select","proxies":choices})
+}
+impl Compiler {
+    pub fn new(root: &Path, topology: Topology) -> Self {
+        Self {
+            seed: Uuid::new_v4(),
+            root: root.into(),
+            topology,
+        }
+    }
+    fn token(&self, key: &str) -> String {
+        format!("{:x}", Sha256::digest(format!("{}{key}", self.seed)))
+    }
+    fn render(&self, id: &str, p: Parts) -> Result<ChannelUnit> {
+        let secret = self.token(&format!("controller:{id}"));
+        let tag = &self.token(&format!("path:{id}"))[..12];
+        let (key, endpoint) = if cfg!(windows) {
+            ("external-controller-pipe", format!(r"\\.\pipe\zelu-{tag}"))
+        } else if cfg!(target_os = "android") {
+            ("external-controller-unix", format!("@zelu-{tag}"))
+        } else {
+            (
+                "external-controller-unix",
+                self.root.join(format!("{tag}.sock")).display().to_string(),
+            )
+        };
+        let mut sockets = vec![];
+        for l in &p.listeners {
+            sockets.push(std::net::SocketAddr::new(
+                l["listen"].as_str().unwrap().parse()?,
+                l["port"].as_u64().unwrap() as u16,
+            ));
+        }
+        let config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false,"listeners":p.listeners,"proxy-groups":p.groups,"proxies":p.nodes,"rules":p.rules,"find-process-mode":"off","geo-auto-update":false});
+        Ok(ChannelUnit {
+            id: id.into(),
+            yaml: serde_yaml_ng::to_string(&config)?,
+            endpoint,
+            secret,
+            probes: p.probes,
+            sockets,
+        })
+    }
+    pub fn compile(
+        &self,
+        c: &CoreConfig,
+        nodes: &[ProxyNode],
+        samples: &Samples,
+    ) -> Result<Vec<ChannelUnit>> {
+        let single = self.topology == Topology::SingleInstance;
+        let d = &c.default_channel;
+        let mut ports = BTreeSet::new();
+        check(
+            &mut ports,
+            &d.listen_host,
+            d.port,
+            d.allow_lan,
+            d.auth.as_ref(),
+        )?;
+        let mut ids = BTreeSet::new();
+        for ch in &c.residential_channels {
+            ensure!(
+                !ch.id.is_empty()
+                    && ch.id != "default"
+                    && ch
+                        .id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    && ids.insert(&ch.id),
+                "invalid channel id"
+            );
+            check(
+                &mut ports,
+                &ch.listen_host,
+                ch.port,
+                ch.allow_lan,
+                ch.auth.as_ref(),
+            )?;
+            ensure!(
+                (1..=16).contains(&ch.top_k_candidates) && ch.ip_check_interval_secs > 0,
+                "invalid probe policy"
+            );
+        }
+        ensure!(c.policy.latency_thresholds_ms.is_sorted(), "unsorted tiers");
+        let mut main = Parts {
+            rules: rules::compile(c, single)?,
+            ..Default::default()
+        };
+        let mut units = vec![];
+        if d.enabled {
+            // No forced proxy in rule mode: it would bypass the custom routing table.
+            main.listeners.push(listener(
+                "main",
+                &d.listen_host,
+                d.port,
+                d.auth.as_ref(),
+                match d.mode {
+                    Mode::Smart => None,
+                    Mode::Global => Some("default"),
+                    Mode::Direct => Some("DIRECT"),
+                },
+            ));
+        }
+        let mut shared: BTreeMap<_, _> = pool(c, nodes, None, false)
+            .into_iter()
+            .map(|n| (&n.id, n))
+            .collect();
+        main.groups.push(group(
+            "default",
+            pool(c, nodes, None, true).iter().map(|n| n.id.clone()),
+        ));
+        for ch in c.residential_channels.iter().filter(|ch| ch.enabled) {
+            let exit = c
+                .exits
+                .iter()
+                .find(|e| e.id == ch.exit_id)
+                .context("missing residential exit")?;
+            ensure!(!exit.server.is_empty() && exit.port > 0, "invalid exit");
+            let id = &ch.id;
+            let data = rules::data(id);
+            let probe = format!("probe-{id}");
+            // Stable assignment prevents toggling a sibling from moving this listener.
+            let digest = Sha256::digest(id.as_bytes());
+            let base = 20000 + u16::from_be_bytes([digest[0], digest[1]]) % 45000;
+            let port = (base..=65535)
+                .chain(20000..base)
+                .find(|port| ports.insert(*port))
+                .context("no free probe ports")?;
+            let auth = Auth {
+                username: "probe".into(),
+                password: self.token(&probe),
+            };
+            let mut part = Parts {
+                rules: vec![format!("MATCH,{data}")],
+                ..Default::default()
+            };
+            part.listeners.push(listener(
+                &data,
+                &ch.listen_host,
+                ch.port,
+                ch.auth.as_ref(),
+                Some(&data),
+            ));
+            part.listeners.push(listener(
+                &probe,
+                "127.0.0.1",
+                port,
+                Some(&auth),
+                Some(&probe),
+            ));
+            let candidates = pool(c, nodes, Some(&ch.transit), true);
+            shared.extend(candidates.iter().map(|n| (&n.id, *n)));
+            let mut hops: Vec<_> = Selector::default()
+                .rank(candidates, samples, &c.policy, 0)
+                .into_iter()
+                .take(ch.top_k_candidates)
+                .map(Some)
+                .collect();
+            if ch.transit == Transit::Direct {
+                hops.push(None);
+            }
+            hops.sort_by_key(|n| n.map(|n| &n.id));
+            let mut chains = BTreeMap::new();
+            for hop in hops {
+                let name = format!("chain-{id}-{}", hop.map_or("exit", |n| &n.id));
+                let mut v = json!(exit.params);
+                v.as_object_mut().unwrap().remove("dialer-proxy");
+                v["name"] = json!(name);
+                v["server"] = json!(exit.server);
+                v["port"] = json!(exit.port);
+                v["type"] = json!(exit.protocol);
+                if exit.protocol == Protocol::Https {
+                    v["type"] = json!("http");
+                    v["tls"] = json!(true);
+                }
+                if let Some(a) = &exit.auth {
+                    match exit.protocol {
+                        Protocol::Vless => v["uuid"] = json!(a.username),
+                        Protocol::Http | Protocol::Https | Protocol::Socks5 => {
+                            v["username"] = json!(a.username);
+                            v["password"] = json!(a.password)
+                        }
+                        _ => v["password"] = json!(a.password),
+                    }
+                }
+                if let Some(n) = hop {
+                    let alias = format!("via-{id}-{}", n.id);
+                    part.nodes.push(node(n, &alias)?);
+                    v["dialer-proxy"] = json!(alias);
+                }
+                part.nodes.push(v);
+                chains.insert(name, hop.map(|n| n.id.clone()));
+            }
+            for g in [&data, &probe] {
+                part.groups.push(group(g, chains.keys().cloned()));
+            }
+            part.probes.push(Probe {
+                id: id.clone(),
+                port,
+                auth,
+                chains,
+                expected: exit.expected_ip,
+                interval: ch.ip_check_interval_secs,
+            });
+            if single {
+                main.listeners.extend(part.listeners);
+                main.groups.extend(part.groups);
+                main.nodes.extend(part.nodes);
+                main.probes.extend(part.probes);
+            } else {
+                if c.rules
+                    .iter()
+                    .any(|r| r.enabled && r.target == RuleTarget::Residential(id.clone()))
+                {
+                    let host = local_host(&ch.listen_host);
+                    let mut bridge = json!({"type":"socks5","name":format!("bridge-{id}"),"server":host,"port":ch.port});
+                    if let Some(a) = &ch.auth {
+                        bridge["username"] = json!(a.username);
+                        bridge["password"] = json!(a.password);
+                    }
+                    main.nodes.push(bridge);
+                }
+                units.push(self.render(id, part)?);
+            }
+        }
+        let sampler = c
+            .residential_channels
+            .iter()
+            .any(|ch| ch.enabled && ch.transit != Transit::Direct);
+        if d.enabled || sampler || single && !main.probes.is_empty() {
+            for n in shared.values() {
+                main.nodes.push(node(n, &n.id)?);
+            }
+            units.insert(0, self.render("default", main)?);
+        }
+        Ok(units)
+    }
+}
+pub fn local_host(host: &str) -> &str {
+    match host {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        h => h,
+    }
+}

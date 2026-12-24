@@ -9,3 +9,25 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zelu-proto.workspace = true
+base64 = "0.22"
+percent-encoding = "2"
+ipnet = "2"
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

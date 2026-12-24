@@ -1,0 +1,173 @@
+:root {
+  color-scheme: light dark;
+  accent-color: var(--action);
+
+  /* Typography & proportional element scale (default: md) */
+  --fs-xs: 11.5px;
+  --fs-sm: 12.5px;
+  --fs-md: 13.5px;
+  --fs-base: 14.5px;
+  --fs-lg: 16px;
+  --fs-xl: 18px;
+  --ctl-sm: 30px;
+  --ctl-md: 32px;
+  --ctl-input: 36px;
+  --btn-sm: 26px;
+  --btn-md: 28px;
+  --btn-lg: 32px;
+  --ico-sm: 14.5px;
+  --ico-md: 15px;
+  --ico-lg: 16px;
+
+  --sw-w: 28px;
+  --sw-h: 16px;
+  --sw-thumb: 12px;
+  --pad-card-x: 14px;
+  --pad-card-y: 9px;
+
+  --row-setting: 56px;
+  --settings-w: 820px;
+  --settings-h: 600px;
+  --settings-nav-w: 188px;
+  --ctl-w: 176px;
+  --dialog-top: calc(16px + env(safe-area-inset-top, 0px));
+  --dialog-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  --gutter: max(24px, calc((100% - var(--wrap, 900px)) / 2));
+
+  font: var(--fs-md)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+
+  /* Shape & motion */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 12px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-mid: 200ms;
+
+  /* Semantic surface, text & status roles */
+  --paper: #fafafa;
+  --black: #0a0a0a;
+  --bg: light-dark(var(--paper), #090909);
+  --subtle: light-dark(#f4f4f4, #0e0e0e);
+  --surface: light-dark(#ffffff, #121212);
+  --soft: light-dark(#ededed, #191919);
+  --track: light-dark(#f0f0f0, #0d0d0d);
+  --elevated: light-dark(#ffffff, #202020);
+  --thumb-off: light-dark(#ffffff, #f5f5f5);
+  --thumb-on: var(--bg);
+  --line: light-dark(#e5e5e5, #222222);
+  --line-strong: light-dark(#d4d4d4, #333333);
+  --ink: light-dark(var(--black), #f5f5f5);
+  --muted: light-dark(#6b6b6b, #8f8f8f);
+  --faint: light-dark(#808080, #666666);
+
+  --action: var(--ink);
+  --action-hover: light-dark(#262626, #dcdcdc);
+  --on-action: var(--bg);
+
+  --warn: light-dark(#8a5a00, #c99738);
+  --warn-bg: light-dark(rgba(138, 90, 0, 0.1), rgba(201, 151, 56, 0.14));
+  --bad: light-dark(#b91c1c, #e05d5d);
+  --bad-bg: light-dark(rgba(185, 28, 28, 0.08), rgba(224, 93, 93, 0.14));
+
+  --scrim: light-dark(rgba(0, 0, 0, 0.36), rgba(0, 0, 0, 0.56));
+
+}
+
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+::selection { background-color: color-mix(in srgb, var(--ink) 20%, transparent); }
+
+:root[data-scale="sm"] {
+  --fs-xs: 10.5px;
+  --fs-sm: 11.5px;
+  --fs-md: 12.5px;
+  --fs-base: 13.5px;
+  --fs-lg: 15px;
+  --fs-xl: 17px;
+  --ctl-sm: 28px;
+  --ctl-md: 30px;
+  --ctl-input: 32px;
+  --btn-sm: 24px;
+  --btn-md: 26px;
+  --btn-lg: 28px;
+  --ico-sm: 13px;
+  --ico-md: 14px;
+  --ico-lg: 15px;
+
+  --pad-card-x: 12px;
+  --pad-card-y: 7px;
+
+  --settings-w: 792px;
+  --settings-h: 576px;
+  --settings-nav-w: 176px;
+
+}
+
+:root[data-scale="lg"] {
+  --fs-xs: 12.5px;
+  --fs-sm: 13.5px;
+  --fs-md: 15px;
+  --fs-base: 16px;
+  --fs-lg: 17.5px;
+  --fs-xl: 20px;
+  --ctl-sm: 34px;
+  --ctl-md: 36px;
+  --ctl-input: 40px;
+  --btn-sm: 30px;
+  --btn-md: 32px;
+  --btn-lg: 36px;
+  --ico-sm: 16px;
+  --ico-md: 17px;
+  --ico-lg: 18px;
+
+  --pad-card-x: 16px;
+  --pad-card-y: 11px;
+
+  --row-setting: 62px;
+  --settings-w: 860px;
+  --settings-h: 640px;
+  --settings-nav-w: 204px;
+
+}
+
+/* Import base.css after the shell to share both palettes and dimensions. */
+:root {
+  --kit-paper: var(--paper);
+  --kit-ink: var(--black);
+  --kit-bg: var(--bg);
+  --kit-card: var(--surface);
+  --kit-text: var(--ink);
+  --kit-subtle: var(--subtle);
+  --kit-soft: var(--soft);
+  --kit-track: var(--track);
+  --kit-elevated: var(--elevated);
+  --kit-border: var(--line);
+  --kit-edge: var(--line-strong);
+  --kit-muted: var(--muted);
+  --kit-faint: var(--faint);
+  --kit-good: var(--ink);
+  --kit-warn: var(--warn);
+  --kit-bad: var(--bad);
+  --kit-win-close: var(--bad);
+  --kit-control-w: var(--ctl-w);
+  --kit-title-height: 52px;
+  --kit-bar-height: var(--kit-title-height);
+  --kit-mac-inset: 102px;
+  --kit-mac-sep: 90px;
+  --kit-tb-size: 32px;
+  --kit-win-w: 46px;
+  --kit-ease: var(--ease);
+  --kit-dur: var(--dur-fast);
+  --kit-mono: var(--mono);
+}
+:root[data-header="compact"] {
+  --kit-title-height: 40px;
+  --kit-bar-height: var(--kit-title-height);
+  --kit-mac-inset: 92px;
+  --kit-mac-sep: 82px;
+  --kit-tb-size: 28px;
+  --kit-win-w: 38px;
+}

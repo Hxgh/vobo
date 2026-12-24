@@ -1,0 +1,203 @@
+export const SHARED_COPY = {
+  brand: ["择流", "Zelu"],
+  close: ["关闭", "Close"],
+  cancel: ["取消", "Cancel"],
+  save: ["保存", "Save"],
+  add: ["添加", "Add"],
+  edit: ["编辑", "Edit"],
+  delete: ["删除", "Delete"],
+  confirm: ["确认", "Confirm"],
+  refresh: ["刷新", "Refresh"],
+  retry: ["重试", "Retry"],
+  copy: ["复制", "Copy"],
+  copied: ["已复制", "Copied"],
+  copy_failed: ["复制失败", "Copy failed"],
+  more: ["更多操作", "More actions"],
+  search: ["搜索", "Search"],
+  name: ["名称", "Name"],
+  internal: ["操作失败", "Operation failed"],
+  loading: ["加载中", "Loading"],
+  idle: ["未连接", "Disconnected"],
+  connecting: ["连接中", "Connecting"],
+  active: ["已连接", "Connected"],
+  bad: ["连接异常", "Connection failed"],
+  default_channel: ["默认代理", "Default proxy"],
+  exit: ["当前出口", "Current exit"],
+  auto_select: ["自动优选", "Automatic selection"],
+  mode: ["代理模式", "Proxy mode"],
+  smart: ["智能", "Smart"],
+  global: ["全局", "Global"],
+  direct: ["直连", "Direct"],
+  regions: ["地区", "Regions"],
+  unlimited: ["不限", "Any"],
+  no_nodes: ["无可用节点", "No available nodes"],
+  port: ["端口", "Port"],
+  copy_port: ["复制端口", "Copy port"],
+  latency: ["延迟", "Latency"],
+  ms: ["毫秒", "ms"],
+  residential: ["家宽分发", "Residential channels"],
+  add_channel: ["添加家宽", "Add residential channel"],
+  no_channels: ["暂无家宽通道", "No residential channels"],
+  route: ["查看链路", "Show route"],
+  relay: ["前置入口", "Relay"],
+  destination: ["家宽出口", "Residential exit"],
+  follow_primary: ["跟随主订阅", "Follow primary subscription"],
+  fallback: ["按序兜底", "Ordered fallback"],
+  expected_ip: ["预期出口地址", "Expected exit IP"],
+  observed_ip: ["实测出口地址", "Observed exit IP"],
+  approve_ip: ["核准新出口地址", "Approve new exit IP"],
+  fail_closed: ["已闭锁", "Fail-closed"],
+  blocked_hint: ["端口仍在监听并拒绝连接，不会回退到默认代理或直连。", "The port stays open and rejects connections without falling back to the default proxy or a direct connection."],
+  verification_hint: ["出口地址按周期及链路变化核验。端口代理无法阻止浏览器绕行。", "Exit IP checks run periodically and on route changes. A port proxy cannot prevent browser bypass."],
+  vpn_hint: ["请启用始终开启的虚拟专用网络并阻止未受保护的连接。", "Enable always-on VPN and block connections without VPN."],
+  subscriptions: ["订阅源", "Subscriptions"],
+  add_subscription: ["添加订阅", "Add subscription"],
+  subscription_url: ["订阅地址", "Subscription URL"],
+  import: ["导入", "Import"],
+  primary: ["主订阅", "Primary subscription"],
+  set_primary: ["设为主订阅", "Set as primary"],
+  priority: ["优先级", "Priority"],
+  healthy: ["健康节点", "Healthy nodes"],
+  quota: ["已用流量", "Data used"],
+  expires: ["到期时间", "Expires"],
+  last_refresh: ["上次刷新", "Last refreshed"],
+  refresh_all: ["全部刷新", "Refresh all"],
+  refresh_failed: ["刷新失败，已保留原缓存。", "Refresh failed. Cached data was kept."],
+  rules: ["自定义规则", "Custom rules"],
+  add_rule: ["添加规则", "Add rule"],
+  rule_type: ["匹配类型", "Match type"],
+  suffix: ["域名后缀", "Domain suffix"],
+  domain: ["完整域名", "Exact domain"],
+  keyword: ["关键词", "Keyword"],
+  cidr: ["地址或网段", "IP or CIDR"],
+  action: ["动作", "Action"],
+  proxy: ["默认代理", "Default proxy"],
+  reject: ["拦截", "Block"],
+  missing_channel: ["引用的家宽已移除，相关通道已闭锁。", "The referenced residential exit was removed. Affected channels are locked."],
+  diagnostics: ["诊断", "Diagnostics"],
+  traffic: ["实时流量", "Live traffic"],
+  upload: ["上传", "Upload"],
+  download: ["下载", "Download"],
+  peak: ["峰值", "Peak"],
+  total: ["总量", "Total"],
+  connections: ["活跃连接", "Active connections"],
+  disconnect: ["断开连接", "Disconnect"],
+  target: ["目标", "Target"],
+  channel: ["通道", "Channel"],
+  no_connections: ["暂无活跃连接", "No active connections"],
+  logs: ["运行日志", "Logs"],
+  timeline: ["诊断与自愈", "Diagnostics and recovery"],
+  recovering: ["正在恢复", "Recovering"],
+  recovered: ["已恢复", "Recovered"],
+  rollback: ["已回滚到上次可用配置", "Restored the last working configuration"],
+  diag_1: ["本机网络离线", "Device offline"],
+  fix_1: ["检查网络连接。", "Check your network connection."],
+  diag_2: ["本地域名解析异常", "Local DNS lookup failed"],
+  fix_2: ["检查本机域名解析设置。", "Check local DNS settings."],
+  diag_3: ["订阅拉取或解析失败", "Subscription download or parsing failed"],
+  fix_3: ["核对订阅地址并刷新。", "Verify the subscription URL and refresh."],
+  diag_4: ["所选地区无节点或前置入口均不可达", "No nodes in the selected regions or all relays unreachable"],
+  fix_4: ["放宽地区筛选或更换订阅。", "Broaden the region filter or switch subscriptions."],
+  diag_5: ["家宽认证被拒或连接超时", "Residential authentication rejected or connection timed out"],
+  fix_5: ["核对家宽凭据和端口。", "Check residential credentials and port."],
+  diag_6: ["出口地址与预期不符", "Exit IP mismatch"],
+  fix_6: ["核实出口归属后再手动核准。", "Verify the exit before approving the change manually."],
+  diag_7: ["本地端口冲突或内核启动失败", "Local port conflict or engine startup failure"],
+  fix_7: ["检查端口占用和内核日志。", "Check port availability and engine logs."],
+  settings: ["设置", "Settings"],
+  settings_tab_general: ["通用", "General"],
+  appearance: ["外观", "Appearance"],
+  theme_system: ["跟随系统", "System"],
+  theme_light: ["浅色", "Light"],
+  theme_dark: ["深色", "Dark"],
+  language: ["语言", "Language"],
+  lang_auto: ["跟随系统", "System"],
+  lang_zh: ["简体中文", "Simplified Chinese"],
+  lang_en: ["英语", "English"],
+  ui_scale: ["界面大小", "Interface size"],
+  scale_sm: ["小", "Small"],
+  scale_md: ["中", "Medium"],
+  scale_lg: ["大", "Large"],
+  system_proxy: ["系统代理", "System proxy"],
+  auto_start: ["开机启动", "Launch at startup"],
+  start_hidden: ["启动时隐藏窗口", "Start hidden"],
+  shortcuts: ["快捷键", "Shortcuts"],
+  network: ["网络", "Network"],
+  listen_address: ["监听地址", "Listen address"],
+  port_conflict: ["端口已被占用", "Port already in use"],
+  about: ["关于与更新", "About & Updates"],
+  version: ["当前版本", "Current version"],
+  check_update: ["检查更新", "Check for updates"],
+  checking: ["正在检查", "Checking for updates"],
+  up_to_date: ["已是最新版本", "Up to date"],
+  update_available: ["有新版本", "Update available"],
+  download_update: ["下载更新", "Download update"],
+  downloading: ["正在下载", "Downloading"],
+  pause: ["暂停", "Pause"],
+  resume: ["继续", "Resume"],
+  install: ["安装更新", "Install update"],
+  installing: ["正在安装", "Installing"],
+  restart: ["重启以完成更新", "Restart to finish updating"],
+  update_failed: ["更新失败", "Update failed"],
+  admin: ["服务端管理台", "Server console"],
+  gateway: ["网关", "Gateway"],
+  overview: ["概览", "Overview"],
+  sign_in: ["登录", "Sign in"],
+  sign_out: ["退出登录", "Sign out"],
+  username: ["管理员账号", "Administrator"],
+  password: ["密码", "Password"],
+  change_password: ["修改密码", "Change password"],
+  auth_failed: ["账号或密码错误", "Invalid credentials"],
+  rate_limited: ["尝试次数过多，请稍后重试。", "Too many attempts. Try again later."],
+  session_expired: ["会话已过期，请重新登录。", "Session expired. Sign in again."],
+  access: ["访问控制", "Access control"],
+  allowlist: ["来源地址白名单", "Source IP allowlist"],
+  authentication: ["身份验证", "Authentication"],
+  access_hint: ["对外开放前请启用认证或配置来源地址白名单。", "Enable authentication or configure a source IP allowlist before external access."],
+  apply: ["应用配置", "Apply configuration"],
+  restart_engine: ["重启内核", "Restart engine"],
+  uptime: ["运行时间", "Uptime"],
+  sync: ["配置同步", "Configuration sync"],
+  read_only: ["离线只读", "Read-only while offline"],
+};
+
+export function createI18n(storageKey = "zelu_lang", extra = {}) {
+  const dict = { ...SHARED_COPY, ...extra };
+  const listeners = new Set();
+  const normalize = v => v === "zh-CN" || v === "en" ? v : "auto";
+  let mode = "auto";
+  if (globalThis.window) {
+    try { mode = normalize(window.localStorage.getItem(storageKey)); } catch {}
+  }
+  let locale;
+  function sync() {
+    const system = (globalThis.navigator?.languages ?? [globalThis.navigator?.language])
+      .find(lang => /^(zh|en)(-|$)/i.test(lang));
+    const next = mode === "auto" ? (/^zh/i.test(system) ? "zh-CN" : "en") : mode;
+    if (locale === next) return;
+    locale = next;
+    if (globalThis.document) document.documentElement.lang = locale;
+    for (const fn of listeners) fn(locale);
+  }
+  sync();
+  globalThis.window?.addEventListener("languagechange", sync);
+  function setLocale(next) {
+    mode = normalize(next);
+    try { globalThis.window?.localStorage.setItem(storageKey, mode); } catch {}
+    sync();
+  }
+  const isZh = () => locale === "zh-CN";
+  const t = key => Object.hasOwn(dict, key) ? dict[key][isZh() ? 0 : 1] : key;
+  return {
+    getMode: () => mode, getLocale: () => locale, setLocale, t, isZh,
+    failure: code => t(Object.hasOwn(dict, code) ? code : "internal"),
+    onChange(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    destroy() {
+      globalThis.window?.removeEventListener("languagechange", sync);
+      listeners.clear();
+    },
+  };
+}

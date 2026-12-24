@@ -1,0 +1,49 @@
+@media (max-width: 767px) {
+  .settings-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .settings-nav {
+    flex-direction: row;
+    padding: 8px 12px;
+    gap: 4px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .settings-nav::-webkit-scrollbar { display: none; }
+  #settings-dialog[data-single="1"] .settings-shell { grid-template-rows: minmax(0, 1fr); }
+  .settings-nav-btn { flex: none; padding: 0 10px; }
+  .settings-nav-btn[aria-current="true"] {
+    background: var(--soft);
+    border-color: transparent;
+  }
+  .settings-scroll { padding: 16px; }
+  #settings-dialog:not([data-single="1"]) .settings-section:last-child { min-height: auto; }
+}
+@media (max-width: 520px) {
+  .settings-item:not(:has(> .settings-item-ctl > .switch)) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .settings-item:has(> .settings-item-ctl > .switch) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  :root { --gutter: 12px; }
+  .channel-row { gap: 5px; }
+  .channel-row .mono { font-size: var(--fs-xs); }
+  .settings-scroll { padding: 12px; }
+}
+@media (pointer: coarse) {
+  .switch, .icon-btn, .region-chip { min-height: 36px; min-width: 34px; }
+  .segmented button { min-height: 36px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .brand-mark[data-state="connecting"] { opacity: .72; }
+}

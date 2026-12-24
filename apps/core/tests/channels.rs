@@ -1,0 +1,257 @@
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::{net::IpAddr, sync::Mutex, time::Duration};
+use zelu_core::{
+    ZeluCore, compiler::*, engine::*, healer::*, prober::*, proto::*, selector::Samples, store::*,
+};
+fn fixture() -> (CoreConfig, Vec<ProxyNode>, Samples) {
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.subscriptions.push(SubscriptionSource {
+        id: "s".into(),
+        ..Default::default()
+    });
+    c.exits.push(ResidentialExit {
+        id: "x".into(),
+        server: "192.0.2.1".into(),
+        port: 443,
+        expected_ip: Some("203.0.113.1".parse().unwrap()),
+        ..Default::default()
+    });
+    c.residential_channels.push(ResidentialChannelConfig {
+        enabled: true,
+        id: "r".into(),
+        exit_id: "x".into(),
+        ..Default::default()
+    });
+    let mut n = vec![];
+    let mut s = Samples::new();
+    for i in 1..=8 {
+        let id = format!("n{i}");
+        s.insert(id.clone(), i * 10);
+        n.push(ProxyNode {
+            id,
+            protocol: "socks5".into(),
+            params: serde_json::from_value(json!({"server":"example.com","port":443})).unwrap(),
+            subscription_id: "s".into(),
+            ..Default::default()
+        })
+    }
+    (c, n, s)
+}
+fn compiler() -> Compiler {
+    Compiler::new(std::path::Path::new("."), Topology::MultiProcess)
+}
+#[test]
+fn structural_isolation_and_top_k() -> Result<()> {
+    let (c, n, s) = fixture();
+    let compiler = compiler();
+    let units = compiler.compile(&c, &n, &s)?;
+    assert_eq!(units.len(), 2);
+    assert!(units == compiler.compile(&c, &n, &s)?);
+    let res = &units[1];
+    assert!(
+        !res.yaml.contains("DIRECT") && !res.yaml.contains("default") && !res.yaml.contains("n5")
+    );
+    let v: Value = serde_yaml_ng::from_str(&res.yaml)?;
+    assert_eq!(v["rules"], json!(["MATCH,data-r"]));
+    assert_eq!(v["profile"]["store-selected"], false);
+    assert_eq!(v["proxies"].as_array().unwrap().len(), 8);
+    for g in v["proxy-groups"].as_array().unwrap() {
+        assert_eq!(g["type"], "select");
+        assert_eq!(g["proxies"][0], "REJECT");
+        assert_eq!(g["proxies"].as_array().unwrap().len(), 5);
+    }
+    assert_eq!(v["listeners"][1]["listen"], "127.0.0.1");
+    assert_eq!(
+        v["listeners"][1]["users"][0]["password"],
+        res.probes[0].auth.password
+    );
+    assert_ne!(res.secret, units[0].secret);
+    assert!(v["external-controller"].is_null());
+    let cold = compiler.compile(&c, &n, &Samples::new())?;
+    assert!(cold[1].probes[0].chains.is_empty());
+    Ok(())
+}
+#[test]
+fn single_and_bridge_rules() -> Result<()> {
+    let (mut c, n, s) = fixture();
+    c.rules.push(CustomRule {
+        pattern: "example.com".into(),
+        target: RuleTarget::Residential("r".into()),
+        ..Default::default()
+    });
+    let mut compiler = compiler();
+    let multi = compiler.compile(&c, &n, &s)?;
+    assert!(multi[0].yaml.contains("DOMAIN-SUFFIX,example.com,bridge-r"));
+    compiler.topology = Topology::SingleInstance;
+    let units = compiler.compile(&c, &n, &s)?;
+    assert_eq!(units.len(), 1);
+    let v: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+    assert_eq!(v["rules"][0], "DOMAIN-SUFFIX,example.com,data-r");
+    assert_eq!(v["listeners"][1]["proxy"], "data-r");
+    assert_eq!(v["listeners"][2]["proxy"], "probe-r");
+    c.residential_channels.clear();
+    assert!(compiler.compile(&c, &n, &s).is_err());
+    Ok(())
+}
+#[test]
+fn ports_and_lan() {
+    let (mut c, n, s) = fixture();
+    let build = |c: &CoreConfig| compiler().compile(c, &n, &s).is_ok();
+    c.default_channel.port = 7898;
+    assert!(!build(&c));
+    c.default_channel.port = 7890;
+    c.default_channel.listen_host = "0.0.0.0".into();
+    assert!(!build(&c));
+    c.default_channel.allow_lan = true;
+    assert!(!build(&c));
+    c.default_channel.auth = Some(Auth {
+        username: "u".into(),
+        password: "p".into(),
+    });
+    assert!(build(&c));
+}
+struct Path {
+    mode: u8,
+    events: Mutex<Vec<String>>,
+}
+impl ProbePath for Path {
+    async fn select(&self, g: &str, n: &str) -> Result<()> {
+        self.events.lock().unwrap().push(format!("{g}:{n}"));
+        Ok(())
+    }
+    async fn measure(&self, _: &Probe) -> Result<(u32, IpAddr, IpAddr)> {
+        let a = "203.0.113.1".parse()?;
+        let b = "203.0.113.2".parse()?;
+        match self.mode {
+            0 => Ok((40, a, a)),
+            1 => Ok((40, a, b)),
+            2 => Ok((40, b, b)),
+            _ => bail!("auth"),
+        }
+    }
+}
+#[tokio::test]
+async fn dual_path_promotion_drift_and_auth() -> Result<()> {
+    let (c, n, s) = fixture();
+    let units = compiler().compile(&c, &n, &s)?;
+    let p = &units[1].probes[0];
+    for mode in 0..4 {
+        let path = Path {
+            mode,
+            events: Mutex::default(),
+        };
+        let (status, issue, _) = verify(&path, p, None).await?;
+        let events = path.events.lock().unwrap();
+        assert!(events[0].starts_with("probe-r:chain-r-"));
+        if mode == 0 {
+            assert!(!status.locked);
+            assert!(events[4].starts_with("data-r:chain-r-"));
+        } else {
+            assert!(status.locked);
+            assert_eq!(events.last().unwrap(), "data-r:REJECT");
+            assert_eq!(
+                issue,
+                Some(if mode == 3 {
+                    DiagnosticLayer::Residential
+                } else {
+                    DiagnosticLayer::IpDrift
+                })
+            );
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn rollback_keeps_sibling_alive() -> Result<()> {
+    let (mut c, n, s) = fixture();
+    let compiler = compiler();
+    let old = compiler.compile(&c, &n, &s)?;
+    let mut engine = MockEngine::default();
+    let window = Duration::from_millis(50);
+    publish(&mut engine, &[], &old, window, || Ok(())).await?;
+    engine.events.clear();
+    c.residential_channels[0].port += 1;
+    let next = compiler.compile(&c, &n, &s)?;
+    engine.fail_next_start.insert("r".into());
+    assert!(
+        publish(&mut engine, &old, &next, window, || Ok(()))
+            .await
+            .is_err()
+    );
+    assert_eq!(engine.active["r"], old[1].yaml);
+    assert!(
+        publish(&mut engine, &old, &next, window, || bail!("disk"))
+            .await
+            .is_err()
+    );
+    assert_eq!(engine.active["r"], old[1].yaml);
+    assert!(!engine.events.iter().any(|e| e.ends_with("default")));
+    Ok(())
+}
+#[tokio::test]
+async fn timeout_restores_healthy_lkg() -> Result<()> {
+    let (mut c, n, s) = fixture();
+    let compiler = compiler();
+    let old = compiler.compile(&c, &n, &s)?;
+    c.residential_channels[0].port += 1;
+    let next = compiler.compile(&c, &n, &s)?;
+    let mut engine = MockEngine::default();
+    let window = Duration::from_millis(15);
+    publish(&mut engine, &[], &old, window, || Ok(())).await?;
+    engine.unhealthy_next_start.insert("r".into());
+    assert!(
+        publish(&mut engine, &old, &next, window, || panic!(
+            "must not commit"
+        ))
+        .await
+        .is_err()
+    );
+    assert!(engine.healthy(&old[1]).await);
+    assert_eq!(engine.active["r"], old[1].yaml);
+    Ok(())
+}
+#[tokio::test]
+async fn runtime_lkg_and_events() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = Store::new(tmp.path())?;
+    let mut core = ZeluCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+    let mut rx = core.subscribe();
+    let (mut c, _, _) = fixture();
+    core.apply(c.clone()).await?;
+    rx.changed().await?;
+    assert!(rx.borrow().residential_channels[0].locked);
+    let before: Value = store.load(LKG)?;
+    c.residential_channels[0].port += 1;
+    core.engine_mut().fail_next_start.insert("r".into());
+    assert!(core.apply(c).await.is_err());
+    assert_eq!(before, store.load::<Value>(LKG)?);
+    core.stop()?;
+    assert!(core.engine_mut().active.is_empty());
+    Ok(())
+}
+#[test]
+fn ordered_diagnostics() {
+    use DiagnosticLayer::*;
+    let all = [
+        Network,
+        Dns,
+        Subscription,
+        Transit,
+        Residential,
+        IpDrift,
+        Engine,
+    ];
+    for i in 0..7 {
+        assert_eq!(
+            diagnose(all[i..].iter().rev().cloned()).unwrap().layer,
+            all[i]
+        );
+    }
+    let mut b = Backoff::default();
+    b.fail(1);
+    assert_eq!(b.next, 2);
+    b.fail(2);
+    assert_eq!(b.next, 4);
+}

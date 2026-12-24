@@ -1,1 +1,386 @@
-//! Shared Core API, channel, rule, and diagnostic protocol definitions for Zelu.
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, net::IpAddr};
+pub type Params = BTreeMap<String, serde_json::Value>;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Socks5,
+    Http,
+    Https,
+    Hysteria2,
+    Ss,
+    Trojan,
+    Vless,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Smart,
+    Global,
+    Direct,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyRegionPolicy {
+    #[default]
+    FallbackAll,
+    StrictLock,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transit {
+    #[default]
+    FollowDefault,
+    Direct,
+    SelectedSubscriptions {
+        subscription_ids: Vec<String>,
+        regions: Vec<String>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchType {
+    #[default]
+    DomainSuffix,
+    Domain,
+    DomainKeyword,
+    IpCidr,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleTarget {
+    #[default]
+    Direct,
+    DefaultProxy,
+    Residential(String),
+    Reject,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticLayer {
+    #[default]
+    Network,
+    Dns,
+    Subscription,
+    Transit,
+    Residential,
+    IpDrift,
+    Engine,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Degraded,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Auth {
+    pub username: String,
+    pub password: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SubscriptionUserinfo {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    pub expire: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub priority: u32,
+    pub node_count: usize,
+    pub userinfo: Option<SubscriptionUserinfo>,
+    pub last_refresh: Option<u64>,
+}
+impl Default for SubscriptionSource {
+    fn default() -> Self {
+        Self {
+            id: Default::default(),
+            name: Default::default(),
+            url: Default::default(),
+            enabled: true,
+            priority: Default::default(),
+            node_count: Default::default(),
+            userinfo: Default::default(),
+            last_refresh: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyNode {
+    pub id: String,
+    pub subscription_id: String,
+    pub protocol: String,
+    pub name: String,
+    pub region: String,
+    pub region_name: String,
+    pub multiplier: f64,
+    pub info: bool,
+    pub transport: String,
+    pub params: Params,
+}
+impl Default for ProxyNode {
+    fn default() -> Self {
+        Self {
+            id: Default::default(),
+            subscription_id: Default::default(),
+            protocol: Default::default(),
+            name: Default::default(),
+            region: Default::default(),
+            region_name: Default::default(),
+            multiplier: 1.0,
+            info: Default::default(),
+            transport: Default::default(),
+            params: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ResidentialExit {
+    pub id: String,
+    pub name: String,
+    pub protocol: Protocol,
+    pub server: String,
+    pub port: u16,
+    pub auth: Option<Auth>,
+    pub params: Params,
+    pub expected_ip: Option<IpAddr>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DefaultChannelConfig {
+    pub enabled: bool,
+    pub listen_host: String,
+    pub allow_lan: bool,
+    pub auth: Option<Auth>,
+    pub port: u16,
+    pub mode: Mode,
+    pub take_system_proxy: bool,
+    pub active_subscription_id: Option<String>,
+    pub auto_fallback_subscriptions: bool,
+    pub selected_regions: Vec<String>,
+    pub empty_region_policy: EmptyRegionPolicy,
+}
+impl Default for DefaultChannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Default::default(),
+            listen_host: "127.0.0.1".into(),
+            allow_lan: Default::default(),
+            auth: Default::default(),
+            port: 7890,
+            mode: Default::default(),
+            take_system_proxy: Default::default(),
+            active_subscription_id: Default::default(),
+            auto_fallback_subscriptions: true,
+            selected_regions: Default::default(),
+            empty_region_policy: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResidentialChannelConfig {
+    pub enabled: bool,
+    pub listen_host: String,
+    pub allow_lan: bool,
+    pub auth: Option<Auth>,
+    pub id: String,
+    pub name: String,
+    pub exit_id: String,
+    pub port: u16,
+    pub transit: Transit,
+    pub top_k_candidates: usize,
+    pub ip_check_interval_secs: u64,
+    pub android_app_packages: Vec<String>,
+}
+impl Default for ResidentialChannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Default::default(),
+            listen_host: "127.0.0.1".into(),
+            allow_lan: Default::default(),
+            auth: Default::default(),
+            id: Default::default(),
+            name: Default::default(),
+            exit_id: Default::default(),
+            port: 7898,
+            transit: Default::default(),
+            top_k_candidates: 4,
+            ip_check_interval_secs: 30,
+            android_app_packages: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomRule {
+    pub id: String,
+    pub enabled: bool,
+    pub match_type: MatchType,
+    pub pattern: String,
+    pub target: RuleTarget,
+    pub remark: String,
+}
+impl Default for CustomRule {
+    fn default() -> Self {
+        Self {
+            id: Default::default(),
+            enabled: true,
+            match_type: Default::default(),
+            pattern: Default::default(),
+            target: Default::default(),
+            remark: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelectionPolicy {
+    pub latency_thresholds_ms: Vec<u32>,
+    pub degrade_confirm_count: u32,
+    pub min_dwell_secs: u64,
+    pub circuit_breaker_base_secs: u64,
+    pub exclude_info_nodes: bool,
+    pub max_multiplier: f64,
+    pub excluded_transit_transports: Vec<String>,
+    pub allowed_protocols: Vec<String>,
+    pub excluded_protocols: Vec<String>,
+}
+impl Default for SelectionPolicy {
+    fn default() -> Self {
+        Self {
+            latency_thresholds_ms: vec![120, 250, 500],
+            degrade_confirm_count: 3,
+            min_dwell_secs: 300,
+            circuit_breaker_base_secs: 120,
+            exclude_info_nodes: true,
+            max_multiplier: 1.5,
+            excluded_transit_transports: vec!["ws".into()],
+            allowed_protocols: Default::default(),
+            excluded_protocols: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CoreConfig {
+    pub subscriptions: Vec<SubscriptionSource>,
+    pub exits: Vec<ResidentialExit>,
+    pub default_channel: DefaultChannelConfig,
+    pub residential_channels: Vec<ResidentialChannelConfig>,
+    pub rules: Vec<CustomRule>,
+    pub policy: SelectionPolicy,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RegionCount {
+    pub code: String,
+    pub name: String,
+    pub count: usize,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DiagnosticIssue {
+    pub layer: DiagnosticLayer,
+    pub action: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelStatus {
+    pub id: String,
+    pub running: bool,
+    pub locked: bool,
+    pub current_node: Option<String>,
+    pub exit_ip: Option<IpAddr>,
+    pub latency_ms: Option<u32>,
+}
+impl Default for ChannelStatus {
+    fn default() -> Self {
+        Self {
+            id: Default::default(),
+            running: Default::default(),
+            locked: true,
+            current_node: Default::default(),
+            exit_ip: Default::default(),
+            latency_ms: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CoreStatus {
+    pub state: RunState,
+    pub default_channel: ChannelStatus,
+    pub residential_channels: Vec<ChannelStatus>,
+    pub available_regions: Vec<RegionCount>,
+    pub diagnostic: Option<DiagnosticIssue>,
+    pub version: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LogEntry {
+    pub timestamp: u64,
+    pub level: String,
+    pub message: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TrafficSnapshot {
+    pub timestamp: u64,
+    pub up: u64,
+    pub down: u64,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FlowEntry {
+    pub id: String,
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub metadata: Params,
+}
+impl ResidentialChannelConfig {
+    pub fn at(index: u16) -> Option<Self> {
+        Some(Self {
+            port: 7898u16.checked_add(index)?,
+            ..Self::default()
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreCommand {
+    Status,
+    Start,
+    Stop,
+    Apply(Box<CoreConfig>),
+    Refresh(String),
+    Check,
+    Flows,
+    Traffic,
+    Logs,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreReply {
+    Status(Box<CoreStatus>),
+    Flows(Vec<FlowEntry>),
+    Traffic(Vec<TrafficSnapshot>),
+    Logs(Vec<LogEntry>),
+    Error(String),
+}
