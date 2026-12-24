@@ -80,4 +80,14 @@ impl Diagnostics {
     pub fn logs(&self) -> Vec<LogEntry> {
         self.logs.iter().cloned().collect()
     }
+    pub fn clear_logs(&mut self) -> Result<()> {
+        self.logs.clear();
+        for f in fs::read_dir(&self.dir)? {
+            let f = f?;
+            if f.file_name().to_str().is_some_and(|n| n.ends_with(".log")) {
+                let _ = fs::remove_file(f.path());
+            }
+        }
+        Ok(())
+    }
 }

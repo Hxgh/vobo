@@ -366,19 +366,23 @@ impl ResidentialChannelConfig {
 #[serde(rename_all = "snake_case")]
 pub enum CoreCommand {
     Status,
+    GetConfig,
     Start,
     Stop,
     Apply(Box<CoreConfig>),
     Refresh(String),
     Check,
     Flows,
+    CloseFlow(String),
     Traffic,
     Logs,
+    ClearLogs,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreReply {
     Status(Box<CoreStatus>),
+    Config(Box<CoreConfig>),
     Flows(Vec<FlowEntry>),
     Traffic(Vec<TrafficSnapshot>),
     Logs(Vec<LogEntry>),

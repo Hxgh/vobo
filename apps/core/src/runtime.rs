@@ -74,6 +74,18 @@ impl<E: EngineAdapter> ZeluCore<E> {
     pub fn config(&self) -> &CoreConfig {
         &self.active.config
     }
+    pub fn nodes(&self) -> &[ProxyNode] {
+        &self.active.nodes
+    }
+    pub fn clear_logs(&mut self) -> Result<()> {
+        self.diagnostics.clear_logs()
+    }
+    pub async fn close_flow(&self, id: &str) -> Result<()> {
+        for u in &self.units {
+            let _ = Controller::from(u).close(id).await;
+        }
+        Ok(())
+    }
     pub fn status(&self) -> CoreStatus {
         self.status.clone()
     }
@@ -477,6 +489,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
     pub async fn execute(&mut self, command: CoreCommand) -> Result<CoreReply> {
         match command {
             CoreCommand::Status => (),
+            CoreCommand::GetConfig => return Ok(CoreReply::Config(Box::new(self.active.config.clone()))),
             CoreCommand::Start => self.start().await?,
             CoreCommand::Stop => self.stop()?,
             CoreCommand::Apply(c) => self.apply(*c).await?,
@@ -484,6 +497,18 @@ impl<E: EngineAdapter> ZeluCore<E> {
             CoreCommand::Check => self.tick(true).await?,
             CoreCommand::Traffic => return Ok(CoreReply::Traffic(self.diagnostics.history())),
             CoreCommand::Logs => return Ok(CoreReply::Logs(self.diagnostics.logs())),
+            CoreCommand::ClearLogs => {
+                self.clear_logs()?;
+                return Ok(CoreReply::Logs(vec![]));
+            }
+            CoreCommand::CloseFlow(id) => {
+                self.close_flow(&id).await?;
+                let mut flows = vec![];
+                for u in &self.units {
+                    flows.extend(Controller::from(u).connections().await?);
+                }
+                return Ok(CoreReply::Flows(flows));
+            }
             CoreCommand::Flows => {
                 let mut flows = vec![];
                 for u in &self.units {
