@@ -25,9 +25,24 @@ tokio = { version = "1", features = ["fs", "io-util", "sync", "signal", "time", 
 zelu-core = { path = "../../../apps/core" }
 zelu-proto = { path = "../../../packages/proto" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+anyhow = "1"
+libloading = "0.8"
+tauri-plugin-zelu = { path = "mobile" }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.build-override]
+# macOS dyld must load host proc macros, including when building Android.
+strip = "none"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

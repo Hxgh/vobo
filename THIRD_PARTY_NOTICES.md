@@ -10,7 +10,9 @@ Zelu is licensed under the MIT License (`LICENSE`). It integrates or bundles the
 ## mihomo (MetaCubeX)
 - Source: `https://github.com/MetaCubeX/mihomo`
 - License: GNU General Public License v3.0 (GPL-3.0)
-- Scope: Unmodified upstream proxy core executed as an external sidecar process (desktop & server) or standalone native engine library (Android). Zelu does not modify upstream mihomo source code; build scripts fetch verified upstream releases by pinned version and SHA-256 checksum.
+- Desktop and server run a separate unmodified sidecar verified by version and SHA-256.
+- Android links mihomo v1.19.35 in-process via the Go c-shared wrapper in `apps/android-core`. No upstream source changes. The distributed combined Android work is subject to GPL-3.0; the MIT terms for Zelu's own source remain available separately.
+- Android distributors must include the [GPLv3 text](https://www.gnu.org/licenses/gpl-3.0.txt), preserve notices, and provide recipients with the complete corresponding source for the shipped version, including the pinned upstream and dependency sources, wrapper, client, and build/install scripts (see `scripts/build-android.sh`), plus installation information where GPLv3 requires it.
 
 ## Built-in Rule Data
 - Source: [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/tree/8b7549438a0fcd7d7c925b1d7fc0351402774eb6/geo), GPL-3.0 ([license](https://github.com/MetaCubeX/meta-rules-dat/blob/master/LICENSE)).

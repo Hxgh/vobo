@@ -1,0 +1,6 @@
+{
+  "identifier": "android-back",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["core:app:allow-register-listener"]
+}

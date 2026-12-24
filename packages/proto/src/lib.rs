@@ -306,6 +306,14 @@ pub struct CoreConfig {
     pub rules: Vec<CustomRule>,
     pub policy: SelectionPolicy,
 }
+
+/// Reserved for Android package attribution. Not accepted as a CoreConfig
+/// field until the host can reliably resolve a flow's owning UID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidAppRoute {
+    pub package: String,
+    pub residential_id: String,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RegionCount {

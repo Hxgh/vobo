@@ -146,6 +146,24 @@ impl Compiler {
         }
         let mut config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false,"listeners":p.listeners,"proxy-groups":p.groups,"proxies":p.nodes,"rules":p.rules,"find-process-mode":"off","geo-auto-update":false});
         config["skip-auth-prefixes"] = json!([]);
+        if self.topology == Topology::SingleInstance {
+            // VpnService owns routes. Go injects its duplicate of the established fd.
+            config["ipv6"] = json!(true);
+            config["tun"] = json!({
+                "enable": true, "stack": "gvisor", "mtu": 1500,
+                "auto-route": false, "auto-detect-interface": false,
+                "dns-hijack": ["any:53"], "inet6-address": ["fd19:19::1/126"]
+            });
+            config["dns"] = json!({
+                "enable": true, "ipv6": true, "enhanced-mode": "redir-host",
+                "nameserver": ["https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"]
+            });
+            config["sniffer"] = json!({
+                "enable": true, "force-dns-mapping": true, "parse-pure-ip": true,
+                "override-destination": false,
+                "sniff": {"HTTP":{"ports":[80,8080]}, "TLS":{"ports":[443,8443]}, "QUIC":{"ports":[443]}}
+            });
+        }
         if let Some((mut ips, auth)) = p.access {
             config["allow-lan"] = json!(true);
             if !ips.is_empty() {

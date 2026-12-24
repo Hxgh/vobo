@@ -10,6 +10,35 @@ use zelu_proto::*;
 pub fn data(id: &str) -> String {
     format!("data-{id}")
 }
+/// Future package rules must precede the default table, including in Direct mode.
+pub fn android_app_rule(c: &CoreConfig, route: &AndroidAppRoute) -> Result<Vec<String>> {
+    ensure!(
+        route
+            .package
+            .split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+        "invalid package"
+    );
+    let prefix = format!("PROCESS-NAME,{}", route.package);
+    let mut rules = vec![];
+    if let Some(ch) = c
+        .residential_channels
+        .iter()
+        .find(|ch| ch.enabled && ch.id == route.residential_id)
+    {
+        ensure!(
+            !ch.id.is_empty()
+                && ch
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid channel"
+        );
+        rules.push(format!("{prefix},{}", data(&ch.id)));
+    }
+    rules.push(format!("{prefix},REJECT"));
+    Ok(rules)
+}
 pub fn compile(c: &CoreConfig, single: bool) -> Result<Vec<String>> {
     table(c, single, true)
 }
@@ -48,15 +77,36 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
                 _ => "IP-CIDR6",
             },
         };
-        out.push(format!(
-            "{kind},{},{target}{}",
-            r.pattern,
-            if kind.starts_with("IP-") {
-                ",no-resolve"
-            } else {
-                ""
-            }
-        ));
+        let residential = matches!(r.target, RuleTarget::Residential(_));
+        if single
+            && (!c.default_channel.enabled || c.default_channel.mode != Mode::Smart && !residential)
+        {
+            continue;
+        }
+        let suffix = if kind.starts_with("IP-") {
+            ",no-resolve"
+        } else {
+            ""
+        };
+        out.push(format!("{kind},{},{target}{suffix}", r.pattern));
+        // mihomo skips unsupported UDP adapters and continues matching.
+        if single && residential && target != "REJECT" {
+            out.push(format!("{kind},{},REJECT{suffix}", r.pattern));
+        }
+    }
+    if single {
+        if !c.default_channel.enabled {
+            return Ok(vec!["MATCH,REJECT".into()]);
+        }
+        match c.default_channel.mode {
+            Mode::Smart => (),
+            Mode::Global => out.push("MATCH,default".into()),
+            Mode::Direct => out.push("MATCH,DIRECT".into()),
+        }
+        if c.default_channel.mode != Mode::Smart {
+            out.push("MATCH,REJECT".into());
+            return Ok(out);
+        }
     }
     match c.default_channel.mode {
         Mode::Global => return Ok(vec!["MATCH,default".into()]),
@@ -92,6 +142,9 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
         }
     }
     out.push("MATCH,default".into());
+    if single {
+        out.push("MATCH,REJECT".into());
+    }
     Ok(out)
 }
 

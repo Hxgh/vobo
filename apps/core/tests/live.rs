@@ -16,7 +16,7 @@ async fn private_runtime_controller() -> Result<()> {
     let mut core = ZeluCore::new_with_runtime(
         Store::new(tmp.path())?,
         SubprocessEngine::new(binary, &runtime),
-        Topology::SingleInstance,
+        Topology::MultiProcess,
         &runtime,
     )?;
     let mut c = CoreConfig::default();
@@ -71,8 +71,17 @@ async fn upstream_cold_start() -> Result<()> {
     assert!(engine.start(&blocked[0]).is_err());
     drop((a, b));
     for t in [Topology::SingleInstance, Topology::MultiProcess] {
-        let units = Compiler::new(tmp.path(), t).compile(&c, &[], &Default::default())?;
-        for u in &units {
+        let mut units = Compiler::new(tmp.path(), t).compile(&c, &[], &Default::default())?;
+        for u in &mut units {
+            // Validate the actual Android configuration but never establish a
+            // device-wide tunnel on the desktop running the listener tests.
+            if t == Topology::SingleInstance {
+                engine.validate(u)?;
+                let mut config: serde_json::Value = serde_yaml_ng::from_str(&u.yaml)?;
+                config["tun"]["enable"] = false.into();
+                u.yaml = serde_yaml_ng::to_string(&config)?;
+            }
+            let u = &*u;
             if u.id != "default" {
                 assert!(!u.yaml.contains("rule-providers"));
                 assert!(u.yaml.contains("MATCH,data-r"));
@@ -300,11 +309,15 @@ async fn local_two_kernel_forwarding() -> Result<()> {
         .await?;
     tokio::time::timeout(Duration::from_secs(4), async {
         let (mut peer, _) = target.accept().await?;
-        assert!(!Controller::from(&up).connections().await?.is_empty());
         stream.write_all(b"hello").await?;
         let mut data = [0; 5];
         peer.read_exact(&mut data).await?;
         assert_eq!(&data, b"hello");
+        // mihomo registers the tracker only after its outbound dial returns,
+        // so the target can accept before the connection is listed.
+        while Controller::from(&up).connections().await?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await??;

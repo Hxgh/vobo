@@ -28,6 +28,9 @@ http-body-util.workspace = true
 bytes.workspace = true
 tempfile = "3"
 
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-roots = "1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

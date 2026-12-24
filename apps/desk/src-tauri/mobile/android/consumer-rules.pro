@@ -1,0 +1,3 @@
+-keep class io.zelu.bridge.ZeluPlugin { *; }
+-keep class io.zelu.bridge.ZeluVpn { *; }
+-keep class io.zelu.bridge.ZeluTile { *; }

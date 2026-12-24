@@ -89,10 +89,66 @@ fn single_and_bridge_rules() -> Result<()> {
     assert_eq!(units.len(), 1);
     let v: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
     assert_eq!(v["rules"][0], "DOMAIN-SUFFIX,example.com,data-r");
+    assert_eq!(v["rules"][1], "DOMAIN-SUFFIX,example.com,REJECT");
+    assert_eq!(v["tun"]["mtu"], 1500);
+    assert_eq!(v["tun"]["auto-route"], false);
+    assert_eq!(v["tun"]["auto-detect-interface"], false);
+    assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
+    assert_eq!(v["sniffer"]["enable"], true);
+    assert_eq!(v["proxy-groups"][1]["proxies"][0], "REJECT");
+    for unit in &multi {
+        let cfg: Value = serde_yaml_ng::from_str(&unit.yaml)?;
+        for key in ["tun", "dns", "sniffer", "ipv6"] {
+            assert!(cfg.get(key).is_none());
+        }
+    }
+    compiler.topology = Topology::MultiProcess;
+    assert!(compiler.compile(&c, &n, &s)? == multi);
+    compiler.topology = Topology::SingleInstance;
     assert_eq!(v["listeners"][1]["proxy"], "data-r");
     assert_eq!(v["listeners"][2]["proxy"], "probe-r");
     c.residential_channels.clear();
     assert!(compiler.compile(&c, &n, &s).is_err());
+    Ok(())
+}
+#[test]
+fn android_residential_never_falls_through() -> Result<()> {
+    let (mut c, _, _) = fixture();
+    c.rules.push(CustomRule {
+        pattern: "192.0.2.0/24".into(),
+        match_type: MatchType::IpCidr,
+        target: RuleTarget::Residential("r".into()),
+        ..Default::default()
+    });
+    let route = AndroidAppRoute {
+        package: "com.example.client".into(),
+        residential_id: "r".into(),
+    };
+    for mode in [Mode::Smart, Mode::Direct, Mode::Global] {
+        c.default_channel.mode = mode;
+        let table = zelu_core::rules::compile(&c, true)?;
+        assert_eq!(table[0], "IP-CIDR,192.0.2.0/24,data-r,no-resolve");
+        assert_eq!(table[1], "IP-CIDR,192.0.2.0/24,REJECT,no-resolve");
+        assert_eq!(table.last().unwrap(), "MATCH,REJECT");
+    }
+    assert_eq!(
+        zelu_core::rules::android_app_rule(&c, &route)?,
+        [
+            "PROCESS-NAME,com.example.client,data-r",
+            "PROCESS-NAME,com.example.client,REJECT"
+        ]
+    );
+    c.residential_channels[0].enabled = false;
+    assert_eq!(
+        zelu_core::rules::compile(&c, true)?[0],
+        "IP-CIDR,192.0.2.0/24,REJECT,no-resolve"
+    );
+    assert_eq!(
+        zelu_core::rules::android_app_rule(&c, &route)?,
+        ["PROCESS-NAME,com.example.client,REJECT"]
+    );
+    c.default_channel.enabled = false;
+    assert_eq!(zelu_core::rules::compile(&c, true)?, ["MATCH,REJECT"]);
     Ok(())
 }
 #[test]

@@ -10,6 +10,7 @@
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:; base-uri 'none'; object-src 'none'",
       "capabilities": [
+        "android-back",
         {
           "identifier": "main-capability",
           "windows": [
@@ -49,6 +50,7 @@
   },
   "bundle": {
     "active": true,
+    "android": { "minSdkVersion": 33 },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
