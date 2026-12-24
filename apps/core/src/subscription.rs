@@ -203,6 +203,17 @@ pub async fn refresh(
     healthy_proxy: Option<&str>,
     proxy_first: bool,
 ) -> Result<Cache> {
+    let entry = download(source, healthy_proxy, proxy_first).await?;
+    let mut cache: Cache = store.load(CACHE)?;
+    cache.insert(source.id.clone(), entry);
+    store.save(CACHE, &cache)?;
+    Ok(cache)
+}
+pub(crate) async fn download(
+    source: &SubscriptionSource,
+    healthy_proxy: Option<&str>,
+    proxy_first: bool,
+) -> Result<CacheEntry> {
     let mut routes = vec![None];
     if healthy_proxy.is_some() {
         routes.push(healthy_proxy);
@@ -212,10 +223,7 @@ pub async fn refresh(
     }
     for route in routes {
         if let Ok(entry) = fetch(source, route).await {
-            let mut cache: Cache = store.load(CACHE)?;
-            cache.insert(source.id.clone(), entry);
-            store.save(CACHE, &cache)?;
-            return Ok(cache);
+            return Ok(entry);
         }
     }
     bail!("subscription fetch or validation failed")

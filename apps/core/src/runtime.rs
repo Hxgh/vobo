@@ -43,6 +43,7 @@ pub struct ZeluCore<E: EngineAdapter = SubprocessEngine> {
     generation: u64,
     force: bool,
     next_rules: u64,
+    refresh_retries: BTreeMap<String, (u64, usize)>,
 }
 impl<E: EngineAdapter> ZeluCore<E> {
     pub fn new(store: Store, engine: E, topology: Topology) -> Result<Self> {
@@ -55,6 +56,24 @@ impl<E: EngineAdapter> ZeluCore<E> {
         topology: Topology,
         runtime: &std::path::Path,
     ) -> Result<Self> {
+        // mihomo v1.19.35 ignores the bearer secret on local controllers and
+        // chmods Unix sockets to 0666. The parent directory is the access boundary.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(runtime)?;
+            let meta = runtime.symlink_metadata()?;
+            // SAFETY: geteuid has no preconditions.
+            ensure!(
+                meta.is_dir() && meta.uid() == unsafe { libc::geteuid() },
+                "runtime must be a directory owned by the current user"
+            );
+            std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(runtime)?;
         let status = CoreStatus {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -77,6 +96,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
             configs: watch::channel(active.config.clone()).0,
             generation: 0,
             next_rules: 0,
+            refresh_retries: BTreeMap::new(),
             force: false,
             active,
             store,
@@ -277,6 +297,11 @@ impl<E: EngineAdapter> ZeluCore<E> {
             self.next_rules = now().saturating_add(d.rule_update_interval_secs);
         }
         if *self.configs.borrow() != next.config {
+            self.refresh_retries.retain(|id, _| {
+                c.subscriptions
+                    .iter()
+                    .any(|s| &s.id == id && self.active.config.subscriptions.contains(s))
+            });
             self.configs.send_replace(next.config.clone());
         }
         self.active = next;
@@ -340,7 +365,76 @@ impl<E: EngineAdapter> ZeluCore<E> {
             self.notify(issues);
             return Err(e);
         }
-        self.apply(c.clone()).await
+        self.apply(c.clone()).await?;
+        self.refresh_retries.remove(id);
+        Ok(())
+    }
+    fn due_subscription(&self, now: u64) -> Option<&SubscriptionSource> {
+        self.config()
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && s.update_interval_secs != 0)
+            .filter_map(|s| {
+                let due = self.refresh_retries.get(&s.id).map_or_else(
+                    || {
+                        s.last_refresh
+                            .map_or(0, |t| t.saturating_add(s.update_interval_secs))
+                    },
+                    |retry| retry.0,
+                );
+                (due <= now).then_some((due, s))
+            })
+            .min_by_key(|(due, _)| *due)
+            .map(|(_, source)| source)
+    }
+    async fn install_subscription(
+        &mut self,
+        id: &str,
+        entry: subscription::CacheEntry,
+    ) -> Result<()> {
+        // parse() returns unique nodes in stable ID order. Compare with the running
+        // snapshot, not a cache that may have survived an interrupted publication.
+        let changed = self
+            .nodes()
+            .iter()
+            .filter(|n| n.subscription_id == id)
+            .ne(&entry.nodes);
+        let mut config = self.config().clone();
+        let source = config
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .context("missing subscription")?;
+        source.last_refresh = Some(entry.refreshed);
+        source.node_count = entry.nodes.len();
+        source.userinfo = entry.userinfo.clone();
+        let mut cache: Cache = self.store.load(CACHE)?;
+        let previous = cache.insert(id.to_owned(), entry);
+        self.store.save(CACHE, &cache)?;
+        let result = async {
+            if changed {
+                return self.apply(config).await;
+            }
+            let mut next = self.active.clone();
+            next.config = config;
+            self.store.save(CONFIG, &next.config)?;
+            if let Err(e) = self.store.save(LKG, &next) {
+                self.store.save(CONFIG, self.config())?;
+                return Err(e);
+            }
+            self.configs.send_replace(next.config.clone());
+            self.active = next;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            cache.remove(id);
+            if let Some(old) = previous {
+                cache.insert(id.to_owned(), old);
+            }
+            self.store.save(CACHE, &cache)?;
+        }
+        result
     }
     fn names(&self, now: u64) -> Vec<String> {
         let c = &self.active.config;
@@ -583,10 +677,35 @@ impl<E: EngineAdapter> ZeluCore<E> {
         }
         let mut guard = core.lock().await;
         let this = guard.borrow_mut();
-        if generation == this.generation {
-            this.diagnostics.record(traffic);
-            this.notify(issues);
+        if generation != this.generation {
+            return Ok(());
         }
+        this.diagnostics.record(traffic);
+        this.notify(issues);
+        // One oldest-due source per scheduler cycle. Never let an obsolete
+        // download write the shared cache after a stop, edit or manual refresh.
+        let Some(source) = this.due_subscription(now).cloned() else {
+            return Ok(());
+        };
+        let proxy = this.healthy_proxy()?;
+        drop(guard);
+        let downloaded = subscription::download(&source, proxy.as_deref(), proxy.is_some()).await;
+        let mut guard = core.lock().await;
+        let this = guard.borrow_mut();
+        if generation != this.generation {
+            return Ok(());
+        }
+        let result = match downloaded {
+            Ok(entry) => this.install_subscription(&source.id, entry).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            let (due, step) = this.refresh_retries.entry(source.id).or_default();
+            *due = crate::now().saturating_add([300, 900, 3600][*step]);
+            *step = (*step + 1).min(2);
+            return Err(e);
+        }
+        this.refresh_retries.remove(&source.id);
         Ok(())
     }
     pub async fn execute(&mut self, command: CoreCommand) -> Result<CoreReply> {
@@ -778,6 +897,95 @@ async fn network_issues() -> Option<DiagnosticLayer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn scheduled_subscription_refresh() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = ZeluCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut c = CoreConfig::default();
+        for id in ["disabled", "a", "b"] {
+            c.subscriptions.push(SubscriptionSource {
+                id: id.into(),
+                url: format!("http://{}/{id}", listener.local_addr()?),
+                update_interval_secs: if id == "disabled" { 0 } else { 43200 },
+                ..Default::default()
+            });
+        }
+        core.apply(c).await?;
+        let core = Mutex::new(core);
+        let node = "socks5://example.com:443#HK";
+        let cycle = async |id: &str, body: &str, stale: bool| -> Result<()> {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut buf = [0; 1024];
+                let n = stream.read(&mut buf).await?;
+                assert!(String::from_utf8_lossy(&buf[..n]).starts_with(&format!("GET /{id} ")));
+                // The download must not hold the core lock.
+                let mut guard = core.try_lock().unwrap();
+                if stale {
+                    guard.stop()?;
+                }
+                drop(guard);
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nSubscription-Userinfo: total=42\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, served) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(ZeluCore::cycle(&core, false), serve)
+            })
+            .await?;
+            served?;
+            result
+        };
+        cycle("a", node, false).await?;
+        assert_eq!(core.lock().await.nodes().len(), 1);
+        cycle("b", node, false).await?;
+        let before = {
+            let mut guard = core.lock().await;
+            assert_eq!(guard.nodes().len(), 2);
+            assert!(guard.due_subscription(now()).is_none());
+            guard.active.config.subscriptions[1].last_refresh = Some(1);
+            guard.generation
+        };
+        cycle("a", node, false).await?;
+        {
+            let mut guard = core.lock().await;
+            assert_eq!(guard.generation, before);
+            assert!(guard.due_subscription(now()).is_none());
+            assert_eq!(
+                guard.config().subscriptions[1]
+                    .userinfo
+                    .as_ref()
+                    .unwrap()
+                    .total,
+                42
+            );
+            guard.active.config.subscriptions[1].last_refresh = Some(1);
+        }
+        for delay in [300, 900, 3600, 3600] {
+            assert!(cycle("a", "proxies: []", false).await.is_err());
+            let mut guard = core.lock().await;
+            let due = guard.refresh_retries["a"].0;
+            assert!(due >= now() + delay - 5 && due <= now() + delay);
+            assert!(guard.due_subscription(due - 1).is_none());
+            assert_eq!(guard.due_subscription(due).unwrap().id, "a");
+            guard.tick(false).await?;
+            assert_eq!(store.load::<Cache>(CACHE)?["a"].nodes[0].name, "HK");
+            guard.refresh_retries.get_mut("a").unwrap().0 = 0;
+        }
+        cycle("a", "socks5://example.com:443#JP", false).await?;
+        {
+            let mut guard = core.lock().await;
+            assert!(guard.refresh_retries.is_empty());
+            assert_eq!(guard.generation, before + 1);
+            assert_eq!(guard.nodes()[0].name, "JP");
+            guard.active.config.subscriptions[1].last_refresh = Some(1);
+        }
+        cycle("a", node, true).await?;
+        assert_eq!(store.load::<Cache>(CACHE)?["a"].nodes[0].name, "JP");
+        Ok(())
+    }
     #[tokio::test]
     async fn rule_generation_is_atomic_and_isolated() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -19,11 +19,17 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn client() -> reqwest::ClientBuilder {
-    // rustls installs the provider selected by crate features unless the host supplied one.
+/// Installs ring as the process-wide rustls provider unless the host chose one.
+/// rustls 0.23.48+ deprecates ring for lacking post-quantum key exchange. Zelu
+/// uses rustls only for control-plane fetches; proxied traffic runs in mihomo.
+pub fn install_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::ClientConfig::builder();
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
+}
+fn client() -> reqwest::ClientBuilder {
+    install_crypto_provider();
     reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(8))

@@ -67,8 +67,8 @@ export function createDefaultChannelCard(opts) {
   for (const mode of ["smart", "global", "direct"]) {
     modes.append(choice("", t(mode), mode === channel.mode, onMode && (() => onMode(mode))));
   }
-  const exit = [channel.current_node, channel.exit_ip].filter(Boolean).join(" · ");
-  const summary = el("div", "truncate muted", channel.locked ? t("fail_closed") : exit || t("idle"));
+  const exit = [channel.region_name, channel.current_node, channel.exit_ip, channel.latency_ms == null ? null : channel.latency_ms + ' ' + t('ms'), channel.tier == null ? null : 'T' + (channel.tier + 1)].filter(Boolean).join(" · ");
+  const summary = el("div", "truncate muted", !channel.enabled ? t("idle") : channel.mode === "direct" ? t("direct") : channel.locked ? t("fail_closed") : exit || t("connecting"));
   summary.title = summary.textContent;
   return el("section", "card", head, summary, modes, createRegionChips({ selected: channel.selected_regions, ...opts }));
 }

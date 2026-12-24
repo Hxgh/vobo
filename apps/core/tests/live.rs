@@ -3,6 +3,43 @@ use anyhow::Result;
 use std::{net::TcpListener, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zelu_core::{compiler::*, controller::Controller, engine::*, healer::confirm, proto::*};
+#[cfg(unix)]
+#[tokio::test]
+async fn private_runtime_controller() -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use zelu_core::{ZeluCore, controller::Endpoint, store::Store};
+    let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let runtime = tmp.path().join("run");
+    let mut core = ZeluCore::new_with_runtime(
+        Store::new(tmp.path())?,
+        SubprocessEngine::new(binary, &runtime),
+        Topology::SingleInstance,
+        &runtime,
+    )?;
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    core.apply(c).await?;
+    assert_eq!(runtime.metadata()?.permissions().mode() & 0o777, 0o700);
+    let socket = std::fs::read_dir(&runtime)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .unwrap();
+    assert!(socket.is_absolute() && socket.metadata()?.file_type().is_socket());
+    // This upstream version accepts even an unrelated token on a local socket.
+    let ctrl = Controller {
+        endpoint: Endpoint::Local(socket.to_string_lossy().into_owned()),
+        secret: "unused".into(),
+    };
+    assert!(ctrl.version().await?["version"].is_string());
+    core.stop()?;
+    Ok(())
+}
 #[tokio::test]
 async fn upstream_cold_start() -> Result<()> {
     let Some(binary) = std::env::var_os("MIHOMO_BIN") else {

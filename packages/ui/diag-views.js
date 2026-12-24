@@ -1,7 +1,7 @@
 import { el } from "./dom.js";
 import { createIconButton, icon } from "./icons.js";
 
-function bytes(value) {
+export function bytes(value) {
   if (!Number.isFinite(value) || value < 0) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let i = 0;

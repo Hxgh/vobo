@@ -1,0 +1,72 @@
+import "./styles/index.css";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { createI18n } from "@ui/i18n.js";
+import { createWorkspace } from "@ui/workspace.js";
+import { el } from "@ui/dom.js";
+import { applyHeaderStyle, applyTheme, watchSystemTheme } from "./kit/settings";
+import { transport } from "./app/transport";
+import { windowChrome } from "./ui/window";
+import { topbar } from "./views/topbar";
+import { settings } from "./dialogs/settings";
+import type { Preferences } from "./model/types";
+
+const root = document.querySelector<HTMLElement>("#app")!;
+const error = el("p", "feedback is-bad");
+error.setAttribute("role", "alert");
+root.append(error);
+function report(e: unknown) {
+  error.textContent = String(e);
+}
+window.addEventListener("unhandledrejection", (e) => report(e.reason));
+async function boot() {
+  const prefs = await invoke<Preferences>("get_preferences");
+  const i18n = createI18n();
+  const win = getCurrentWindow();
+  function apply(p: Preferences) {
+    Object.assign(prefs, p);
+    i18n.setLocale(p.language);
+    document.title = i18n.t("brand");
+    document.documentElement.dataset.scale = p.scale;
+    applyHeaderStyle(p.header);
+    applyTheme(p.theme);
+    void win.setTitle(document.title).catch(report);
+    void win.setTheme(p.theme === "system" ? null : p.theme).catch(report);
+  }
+  apply(prefs);
+  const offTheme = watchSystemTheme(() => applyTheme(prefs.theme));
+  const main = el("main");
+  const header = topbar(
+    i18n.t,
+    () => workspace.power(),
+    () => workspace.diagnostics(),
+    () => dialog.open(),
+  );
+  root.replaceChildren(header.bar, error, main);
+  const offWindow = windowChrome(header.bar);
+  const offError = await listen<string>("desk-error", (e) => report(e.payload));
+  const workspace = await createWorkspace({
+    root: main,
+    t: i18n.t,
+    transport,
+    systemProxy: true,
+    onChange: header.draw,
+  });
+  const dialog = settings(i18n.t, prefs, apply, workspace.network);
+  const offLanguage = i18n.onChange(() => workspace.refreshLanguage());
+  window.addEventListener(
+    "pagehide",
+    () => {
+      offLanguage();
+      offTheme();
+      offWindow();
+      offError();
+      dialog.destroy();
+      workspace.destroy();
+      i18n.destroy();
+    },
+    { once: true },
+  );
+}
+void boot().catch(report);

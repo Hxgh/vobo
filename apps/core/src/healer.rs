@@ -58,12 +58,19 @@ pub(crate) async fn publish_async(
     for u in new.iter().filter(affected) {
         engine.validate(u)?;
     }
+    let mut touched = BTreeSet::new();
     let attempt = async {
-        for u in old.iter().filter(affected) {
+        for u in old.iter().filter(|u| !new.iter().any(|n| n.id == u.id)) {
+            touched.insert(&u.id);
             engine.stop(&u.id)?;
         }
         for u in new.iter().filter(affected) {
-            engine.start(u)?;
+            touched.insert(&u.id);
+            if let Some(previous) = old.iter().find(|o| o.id == u.id) {
+                engine.reload(previous, u)?;
+            } else {
+                engine.start(u)?;
+            }
             confirm(engine, u, window).await?;
         }
         commit.await
@@ -71,11 +78,18 @@ pub(crate) async fn publish_async(
     .await;
     if let Err(e) = attempt {
         let mut failed = false;
-        for u in new.iter().filter(affected) {
+        for u in new
+            .iter()
+            .filter(|u| touched.contains(&u.id) && !old.iter().any(|o| o.id == u.id))
+        {
             failed |= engine.stop(&u.id).is_err();
         }
-        for u in old.iter().filter(affected) {
-            failed |= engine.start(u).is_err() || confirm(engine, u, window).await.is_err();
+        for u in old.iter().filter(|u| touched.contains(&u.id)) {
+            let restored = match new.iter().find(|n| n.id == u.id) {
+                Some(candidate) => engine.reload(candidate, u),
+                None => engine.start(u),
+            };
+            failed |= restored.is_err() || confirm(engine, u, window).await.is_err();
         }
         if failed {
             bail!("rollback health check failed: {e}")

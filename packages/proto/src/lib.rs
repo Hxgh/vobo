@@ -103,6 +103,12 @@ pub struct SubscriptionSource {
     pub node_count: usize,
     pub userinfo: Option<SubscriptionUserinfo>,
     pub last_refresh: Option<u64>,
+    /// Zero disables automatic subscription refresh.
+    #[serde(default = "subscription_interval")]
+    pub update_interval_secs: u64,
+}
+fn subscription_interval() -> u64 {
+    43200
 }
 impl Default for SubscriptionSource {
     fn default() -> Self {
@@ -115,6 +121,7 @@ impl Default for SubscriptionSource {
             node_count: Default::default(),
             userinfo: Default::default(),
             last_refresh: Default::default(),
+            update_interval_secs: subscription_interval(),
         }
     }
 }

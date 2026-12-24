@@ -1,0 +1,70 @@
+@import "../kit/layout.css";
+@import "../../../../packages/ui/base.css";
+.kit-bar.topbar {
+  position: sticky;
+  top: 0;
+}
+.kit-bar .kit-toolbar > button {
+  background: var(--surface);
+}
+.kit-bar .kit-toolbar > button:hover {
+  background: var(--soft);
+}
+:root[data-header="compact"] .kit-toolbar > button {
+  border-color: transparent;
+  background: transparent;
+}
+.kit-brand {
+  margin-right: auto;
+}
+.kit-toolbar .switch {
+  display: flex;
+  align-items: center;
+}
+.kit-toolbar .switch-track {
+  display: block;
+}
+@media (max-width: 400px) {
+  .os-windows .kit-bar {
+    padding-left: 10px;
+    gap: 4px;
+  }
+  .os-windows .kit-toolbar {
+    gap: 4px;
+  }
+}
+.preferences .channel-row {
+  min-height: var(--row-setting);
+  border-bottom: 1px solid var(--line);
+}
+.preferences .select-wrap {
+  width: min(54%, var(--kit-control-w));
+}
+.preferences .dialog-body {
+  gap: 0;
+}
+.preferences h3 {
+  margin: 18px 0 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-base);
+}
+.preferences .update {
+  margin: 12px 0 4px;
+  display: grid;
+  gap: 10px;
+}
+
+/* Keep the product name visible at the default 430px width. */
+.topbar .kit-brand strong { display: block; }
+:root[data-header="standard"] {
+  --kit-mac-inset: 102px;
+  --kit-mac-sep: 90px;
+  --kit-tb-size: 32px;
+  --kit-win-w: 46px;
+}
+@media (max-width: 399px) {
+  :root.os-windows[data-header="standard"] { --kit-win-w: 38px; }
+}
+dialog[open] { animation: none; }

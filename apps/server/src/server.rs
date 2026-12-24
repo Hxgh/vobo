@@ -361,7 +361,7 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 pub async fn run_cli(args: Vec<String>) -> Result<()> {
-    let _ = rustls::ClientConfig::builder();
+    zelu_core::install_crypto_provider();
     let cmd = args.first().map(String::as_str).unwrap_or("serve");
     ensure!(
         matches!(cmd, "admin" | "passwd" | "serve"),

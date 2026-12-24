@@ -128,6 +128,12 @@ fn cooldown_reset() {
 }
 #[test]
 fn serde_defaults() {
+    assert_eq!(
+        serde_json::from_str::<SubscriptionSource>("{}")
+            .unwrap()
+            .update_interval_secs,
+        43200
+    );
     let c: CoreConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(c.default_channel.listen_host, "127.0.0.1");
     assert_eq!(c.default_channel.port, 7890);

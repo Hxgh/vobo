@@ -41,3 +41,25 @@ body:has(> .signin), .signin-wrap { min-height: 100dvh; display: flex; flex-dire
 .fail-closed { color: var(--bad); background: var(--bad-bg); padding: 2px 6px; border-radius: var(--radius-sm); }
 .quota { height: 3px; background: var(--soft); border-radius: 2px; overflow: hidden; }
 .quota > span { display: block; height: 100%; background: var(--ink); }
+
+.welcome { display:flex; min-height:calc(100dvh - var(--kit-bar-height)); padding-block:24px; }
+.signin h2 { font-size:var(--fs-xl); letter-spacing:-.02em; }
+.signin .primary { height:var(--ctl-input); }
+.field,.stack,.editor-group,.block { display:grid; min-width:0; gap:8px; }
+.field { gap:5px; font-size:var(--fs-sm); color:var(--muted); }
+.field input,.field select { color:var(--ink); font-size:var(--fs-md); width:100%; }
+.pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.editor-group { padding:10px; border:1px solid var(--line); border-radius:var(--radius); }
+.dialog-footer { padding:12px 18px; border-top:1px solid var(--line); display:flex; justify-content:flex-end; }
+.dialog-footer button { min-width:80px; }
+.feedback:not(:empty) { padding:10px 16px; overflow-wrap:anywhere; background:var(--bad-bg); }
+.logs { white-space:pre-wrap; overflow-wrap:anywhere; font-size:var(--fs-xs); margin:0; }
+.card-tools { border-top:1px solid var(--line); padding-top:9px; font-size:var(--fs-sm); }
+.block-heading { padding-inline:4px; }
+.text-action { color:var(--muted); font-size:var(--fs-sm); }
+.text-action:hover { color:var(--ink); }
+.block .channel:only-child.muted { text-align:center; padding:30px 10px; }
+.card-flow { max-width:760px; margin:auto; }
+.card-flow > .card { gap:14px; padding-block:14px; }
+.channel .channel-row > span.mono.truncate { min-width:0; }
+.dialog-body > * { min-width:0; }

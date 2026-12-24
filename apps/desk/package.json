@@ -1,0 +1,19 @@
+{
+  "name": "@zelu/desk",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0",
+    "@tauri-apps/cli": "^2.9.0"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "~2.12.0"
+  }
+}

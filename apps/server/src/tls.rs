@@ -115,7 +115,7 @@ mod tests {
     use super::Tls;
     #[tokio::test]
     async fn invalid_tls_never_downgrades_to_http() {
-        let _ = rustls::ClientConfig::builder();
+        zelu_core::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let invalid = dir.path().join("invalid.pem");
         std::fs::write(&invalid, "invalid").unwrap();

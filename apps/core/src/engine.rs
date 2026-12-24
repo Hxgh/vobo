@@ -11,6 +11,10 @@ pub trait EngineAdapter: Send {
     fn validate(&mut self, u: &ChannelUnit) -> Result<()>;
     fn start(&mut self, u: &ChannelUnit) -> Result<()>;
     fn stop(&mut self, id: &str) -> Result<()>;
+    fn reload(&mut self, old: &ChannelUnit, new: &ChannelUnit) -> Result<()> {
+        self.stop(&old.id)?;
+        self.start(new)
+    }
     fn is_alive(&mut self, id: &str) -> bool;
     fn healthy(&mut self, u: &ChannelUnit) -> impl Future<Output = bool> + Send {
         async move {
@@ -57,6 +61,9 @@ impl SubprocessEngine {
         // Never persist rendered credentials or expose them in the command line.
         let cfg: serde_json::Value = serde_yaml_ng::from_str(&u.yaml)?;
         let mut cmd = Command::new(&self.binary);
+        // Local pipes bypass bearer authentication. Never fall back to mihomo's BU ACL.
+        #[cfg(windows)]
+        cmd.env("LISTEN_NAMEDPIPE_SDDL", pipe_sddl()?);
         if let Some(path) = cfg["rule-providers"]["geosite-cn"]["path"]
             .as_str()
             .and_then(|p| Path::new(p).parent())
@@ -79,6 +86,60 @@ impl SubprocessEngine {
             return Err(e.into());
         }
         Ok(child)
+    }
+}
+#[cfg(windows)]
+fn pipe_sddl() -> Result<String> {
+    use std::{
+        io::Error,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, LocalFree},
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    // SAFETY: the owned token and pointer-aligned buffer outlive all SID uses.
+    // ConvertSidToStringSidW returns a NUL-terminated allocation owned by LocalFree.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(Error::last_os_error().into());
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let mut len = 0;
+        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut len);
+        let err = Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(err.into());
+        }
+        let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        ) == 0
+        {
+            return Err(Error::last_os_error().into());
+        }
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut sid = null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
+            return Err(Error::last_os_error().into());
+        }
+        let mut n = 0;
+        while *sid.add(n) != 0 {
+            n += 1;
+        }
+        let value = String::from_utf16(std::slice::from_raw_parts(sid, n));
+        LocalFree(sid.cast());
+        Ok(format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", value?))
     }
 }
 fn terminate(child: &mut Child) -> Result<()> {
@@ -159,6 +220,11 @@ pub struct MockEngine {
     pub stalled: BTreeSet<String>,
 }
 impl EngineAdapter for MockEngine {
+    fn reload(&mut self, old: &ChannelUnit, new: &ChannelUnit) -> Result<()> {
+        self.events.push(format!("reload:{}", old.id));
+        self.stop(&old.id)?;
+        self.start(new)
+    }
     fn validate(&mut self, u: &ChannelUnit) -> Result<()> {
         self.events.push(format!("validate:{}", u.id));
         ensure!(!self.invalid.contains(&u.id), "invalid");

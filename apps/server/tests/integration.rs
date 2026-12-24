@@ -33,7 +33,7 @@ fn command(dir: &TempDir) -> Command {
 }
 impl Server {
     async fn start(trusted: bool) -> Self {
-        let _ = rustls::ClientConfig::builder();
+        zelu_core::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let addr = TcpListener::bind("127.0.0.1:0")
             .unwrap()

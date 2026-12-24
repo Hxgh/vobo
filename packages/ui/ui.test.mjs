@@ -144,3 +144,26 @@ test("bounded traffic plot, individual disconnect and diagnostic advice", ctx =>
   const list = createDiagnosticTimeline({ t, events: [{ layer: "ip_drift", time: "12:00" }] });
   assert.equal(list.find("div")[0].children[0], "diag_6 · fix_6");
 });
+
+import { listenerAuth } from "./editors.js";
+import { proxyUrl, routeSteps } from "./workspace.js";
+test("LAN cannot open without access control and credentials are URL encoded",()=>{
+  const t=k=>k;
+  assert.throws(()=>listenerAuth("","",true," ",t),/access_hint/);
+  assert.throws(()=>listenerAuth("a:b","x",true,"",t),/invalid/);
+  assert.deepEqual(listenerAuth("","",true,"192.0.2.0/24, 203.0.113.9/32",t).allowed_ips,["192.0.2.0/24","203.0.113.9/32"]);
+  const channel=listenerAuth("a@b","a/b?",false,"",t);
+  assert.equal(proxyUrl({...channel,port:17890}),"socks5://a%40b:a%2Fb%3F@127.0.0.1:17890");
+});
+test("failed hop comes only from the reported cause",()=>{
+  for(const [layer,failures] of [["transit",[true,false]],["residential",[false,true]],["ip_drift",[false,true]],["network",[false,false]]]){
+    assert.deepEqual(routeSteps(k=>k,{locked:true},{layer}).map(s=>s.failed),failures);
+  }
+});
+test("shared views never interpret a subscription name as markup",ctx=>{
+  mockDocument(ctx);
+  const name="<img src=x onerror=alert(1)>";
+  const list=createResidentialList({t:k=>k,channels:[{name,port:17890}]});
+  assert.equal(list.find("button")[0].children[0],name);
+  for(const file of modules)assert.doesNotMatch(read(file),/innerHTML|insertAdjacentHTML/);
+});

@@ -125,13 +125,17 @@ impl Compiler {
         let tag = &self.token(&format!("path:{id}"))[..12];
         let (key, endpoint) = if cfg!(windows) {
             ("external-controller-pipe", format!(r"\\.\pipe\zelu-{tag}"))
-        } else if cfg!(target_os = "android") {
-            ("external-controller-unix", format!("@zelu-{tag}"))
         } else {
-            (
-                "external-controller-unix",
-                self.root.join(format!("{tag}.sock")).display().to_string(),
-            )
+            let path = std::path::absolute(self.root.join(format!("{tag}.sock")))?;
+            let path = path
+                .to_str()
+                .context("controller socket path must be UTF-8")?;
+            ensure!(
+                path.len() < 104,
+                "controller socket path too long: {} bytes (maximum 103)",
+                path.len()
+            );
+            ("external-controller-unix", path.to_owned())
         };
         let mut sockets = vec![];
         for l in &p.listeners {

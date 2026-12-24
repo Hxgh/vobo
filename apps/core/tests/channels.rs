@@ -181,6 +181,8 @@ async fn rollback_keeps_sibling_alive() -> Result<()> {
             .is_err()
     );
     assert_eq!(engine.active["r"], old[1].yaml);
+    assert_eq!(engine.events.iter().filter(|e| *e == "reload:r").count(), 2);
+    engine.events.clear();
     assert!(
         publish(&mut engine, &old, &next, window, || bail!("disk"))
             .await
@@ -188,6 +190,42 @@ async fn rollback_keeps_sibling_alive() -> Result<()> {
     );
     assert_eq!(engine.active["r"], old[1].yaml);
     assert!(!engine.events.iter().any(|e| e.ends_with("default")));
+    assert_eq!(engine.events.iter().filter(|e| *e == "reload:r").count(), 2);
+    engine.events.clear();
+    publish(&mut engine, &old, &next, window, || Ok(())).await?;
+    assert_eq!(
+        engine.events,
+        ["validate:r", "reload:r", "stop:r", "start:r"]
+    );
+    engine.events.clear();
+    publish(&mut engine, &next, &next[..1], window, || Ok(())).await?;
+    publish(&mut engine, &next[..1], &next, window, || Ok(())).await?;
+    assert_eq!(engine.events, ["stop:r", "validate:r", "start:r"]);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn private_runtime_and_unix_path_limit() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let runtime = tmp.path().join("run");
+    for existing in [false, true] {
+        if existing {
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let _core = ZeluCore::new_with_runtime(
+            Store::new(tmp.path())?,
+            MockEngine::default(),
+            Topology::SingleInstance,
+            &runtime,
+        )?;
+        assert_eq!(runtime.metadata()?.permissions().mode() & 0o777, 0o700);
+    }
+    let (c, n, s) = fixture();
+    let path = std::path::Path::new("/").join("界".repeat(28) + "x");
+    let compiler = Compiler::new(&path, Topology::SingleInstance);
+    let error = compiler.compile(&c, &n, &s).err().unwrap();
+    assert!(error.to_string().contains("104 bytes"));
     Ok(())
 }
 #[tokio::test]
