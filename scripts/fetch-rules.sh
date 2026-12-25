@@ -13,7 +13,7 @@ tmp=$(mktemp -d "$output/.rules.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 while read -r file sha; do
   target="$tmp/${file/\//-}"
-  curl --noproxy '*' --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 \
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 \
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$commit/geo/$file" -o "$target"
   if command -v sha256sum >/dev/null; then
     digest=$(sha256sum "$target")

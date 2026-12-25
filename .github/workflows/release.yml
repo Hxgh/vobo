@@ -384,7 +384,7 @@ jobs:
           rules_commit="$(awk -F= '/^commit=/{print $2; exit}' scripts/fetch-rules.sh)"
           [[ -n "$mihomo_ver" && -n "$rules_commit" ]] || { echo "Missing pinned mihomo/rules version" >&2; exit 1; }
           gpl_stage="$(mktemp -d)"
-          trap 'rm -rf "${gpl_stage:?}"' EXIT
+          trap 'chmod -R u+w "${gpl_stage:?}" 2>/dev/null || true; rm -rf "${gpl_stage:?}"' EXIT
           pkg_dir="$gpl_stage/vobo-${TAG}-gpl-sources"
           mkdir -p "$pkg_dir/upstream" "$pkg_dir/android-core" "$pkg_dir/go-mod-cache"
           cp LICENSES/GPL-3.0.txt THIRD_PARTY_NOTICES.md "$pkg_dir/"

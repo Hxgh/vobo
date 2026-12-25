@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
   foreach ($file in $files.Keys) {
     $target = Join-Path $tmp ($file.Replace('/', '-'))
-    curl.exe --noproxy '*' --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$commit/geo/$file" -o $target
+    curl.exe --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$commit/geo/$file" -o $target
     if ($LASTEXITCODE -ne 0 -or (Get-FileHash -Algorithm SHA256 $target).Hash -ne $files[$file]) {
       throw "Download or SHA-256 failure: $file"
     }
