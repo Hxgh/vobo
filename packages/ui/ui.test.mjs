@@ -387,6 +387,8 @@ test("nodes and rules views filter cleanly and default rules fold is collapsed",
   assert.equal(builtinCells[0].title, "geosite-private");
   assert.equal(builtinCells[0].findClass("builtin-rule-name")[0].children[0], "builtin_rs_private_domain");
   assert.equal(rulesView.findClass("builtin-source-desc")[0].children[0], "rules_source_desc");
+  assert.equal(rulesView.findClass("builtin-preview-pill").length, 5);
+  assert.equal(rulesView.findClass("builtin-preview-counts").length, 1);
 });
 
 test("bounded traffic plot, 7-layer diagnostics, individual disconnect and timeline", ctx => {
@@ -394,6 +396,7 @@ test("bounded traffic plot, 7-layer diagnostics, individual disconnect and timel
   const t = key => key;
   const healthyLayers = createDiagnosticLayers({ t, diagnostic: null });
   assert.equal(healthyLayers.findClass("diag-layer-cell").length, 7);
+  assert.match(healthyLayers.className, /is-healthy/);
   assert.equal(healthyLayers.findClass("diag-layer-summary").length, 0);
   const layers = createDiagnosticLayers({ t, diagnostic: { layer: "ip_drift", action: "verify" } });
   assert.equal(layers.findClass("diag-layer-cell").length, 7);
@@ -409,8 +412,12 @@ test("bounded traffic plot, 7-layer diagnostics, individual disconnect and timel
   sampled.update({ timestamp: 3, up: 2, down: 4 });
   assert.equal(sampled.el.find("span")[2].children[0], "total ≈ 8 B");
   let stopped;
-  const table = createConnectionTable({ t, connections: [{ id: "one" }, { id: "two" }],
+  const hashId = "n" + "a".repeat(64);
+  const table = createConnectionTable({ t, connections: [{ id: "one", chains: [hashId, "default"] }, { id: "two" }],
     onDisconnect: id => { stopped = id; } });
+  const flowMeta = table.findClass("narrow-flow-meta")[0];
+  assert.equal(flowMeta.findClass("meta-sep").length, 0);
+  assert.equal(flowMeta.children[0].children[0], "…aaaaaa → default_channel");
   table.find("button")[1].click();
   assert.equal(stopped, "two");
   const list = createDiagnosticTimeline({ t, events: [{ layer: "ip_drift", time: "12:00" }] });

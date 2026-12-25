@@ -158,6 +158,27 @@ export function createRulesView({
     icon("clock"),
     el("span", "mono builtin-age", formatRelativeTime(t, status?.rules_updated_at)),
   );
+  const directCount = BUILTIN_RULE_SETS.filter((rs) => rs.action === "direct").length;
+  const proxyCount = BUILTIN_RULE_SETS.length - directCount;
+  const previewPills = el("div", "builtin-preview-pills");
+  previewPills.setAttribute("aria-hidden", "true");
+  for (const rs of BUILTIN_RULE_SETS) {
+    const pill = el(
+      "span",
+      "builtin-preview-pill",
+      el("span", "truncate", t(rs.labelKey)),
+      el("span", "builtin-preview-act muted", ruleTargetLabel(t, rs.action, channels)),
+    );
+    previewPills.append(pill);
+  }
+  const previewCounts = el(
+    "div",
+    "builtin-preview-counts muted",
+    el("span", "", `${t("direct")} ${directCount}`),
+    el("span", "meta-sep"),
+    el("span", "", `${t("proxy")} ${proxyCount}`),
+  );
+  const previewWrap = el("div", "builtin-inline-preview", previewPills, previewCounts);
   const summaryRow = el(
     "summary",
     "builtin-summary",
@@ -165,9 +186,10 @@ export function createRulesView({
       "div",
       "builtin-summary-left",
       el("span", "builtin-title", t("rules_builtin_title")),
-      el("span", "mono muted builtin-count", "5"),
+      el("span", "mono muted builtin-count", String(BUILTIN_RULE_SETS.length)),
       ageWrap,
     ),
+    previewWrap,
     updateBtn,
   );
   const grid = el("div", "builtin-rules-grid");

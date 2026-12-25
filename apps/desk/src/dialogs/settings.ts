@@ -471,7 +471,7 @@ export function settings(
               title: source.name,
               sub: info,
               monoSub: true,
-              control: el("div", "settings-inline-actions", primaryBtn, refreshBtn, editBtn, deleteBtn),
+              control: el("div", "settings-inline-actions settings-sub-actions", primaryBtn, refreshBtn, editBtn, deleteBtn),
             });
           })
         : [
@@ -910,9 +910,10 @@ export function settings(
         subText = [t("update_failed"), state.version, state.message].filter(Boolean).join(" · ");
       }
 
-      const ctls = el("div", "settings-inline-actions");
+      const ctls = el("div", "settings-inline-actions settings-update-actions");
+      const primaryUpdate = ["available", "paused", "ready"].includes(state.status);
       if (!["checking", "installing", "restart_required"].includes(state.status))
-        ctls.append(button("button", t(label), () => void act(cmd)));
+        ctls.append(button(primaryUpdate ? "button primary" : "button", t(label), () => void act(cmd)));
       if (isActionableUpdateState(state) && ["downloading", "paused", "ready"].includes(state.status))
         ctls.append(button("button", t("cancel"), () => void act("cancel_update")));
 
@@ -920,7 +921,7 @@ export function settings(
         state.release_url && state.release_url.startsWith("https://github.com/Hxgh/vobo")
           ? state.release_url
           : RELEASES_PAGE_URL;
-      const openReleaseBtn = button("button", t("open_release_page"), () => {
+      const openReleaseBtn = button("button", "GitHub Releases", () => {
         aboutError = "";
         void invoke("open_url", { url: releaseUrl }).catch((e) => {
           aboutError = String(e);

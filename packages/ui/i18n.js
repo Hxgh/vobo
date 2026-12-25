@@ -229,7 +229,6 @@ export const SHARED_COPY = {
   behavior_group: ["行为", "Behavior"],
   autostart_uninstalled: ["安装到应用目录后可开启", "Install the app to enable"],
   about_release_page: ["发布页面", "Releases"],
-  open_release_page: ["打开下载页", "Open releases"],
   update_notes: ["更新内容", "Release notes"],
   update_empty_notes: ["暂无更新说明", "No release notes provided"],
   update_not_checked: ["尚未检查", "Not checked yet"],

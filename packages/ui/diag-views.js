@@ -37,7 +37,7 @@ export function createDiagnosticLayers({ t, diagnostic = null, failedLayers = []
     strip.append(cell);
   }
 
-  const box = el("div", "diag-layers-box", strip);
+  const box = el("div", primaryIdx > 0 ? "diag-layers-box" : "diag-layers-box is-healthy", strip);
   if (primaryIdx > 0) {
     const detail = diagnostic?.action || t("fix_" + primaryIdx);
     box.append(
@@ -146,9 +146,20 @@ export function createConnectionTable({ t, connections = [], onDisconnect }) {
   const body = el("tbody");
   const narrowList = el("div", "narrow-list diag-narrow-only");
 
+  const formatChainToken = (raw) => {
+    const token = String(raw || "");
+    if (token === "default") return t("default_channel");
+    if (token === "DIRECT") return t("direct");
+    if (token === "REJECT") return t("reject");
+    if (/^n[0-9a-f]{40,}$/i.test(token)) return "…" + token.slice(-6);
+    return token;
+  };
+
   for (const flow of connections) {
     const target = flow.target || flow.metadata?.host || flow.metadata?.destinationIP || "—";
-    const channel = flow.channel || flow.chains?.join(" → ") || "—";
+    const channel =
+      flow.channel ||
+      (flow.chains?.length ? flow.chains.map(formatChainToken).join(" → ") : "—");
     const stopWide = createIconButton({
       icon: "unlink",
       title: t("disconnect"),
@@ -189,12 +200,14 @@ export function createConnectionTable({ t, connections = [], onDisconnect }) {
         el("div", "narrow-row-top", Object.assign(el("span", "truncate grow node-title", target), { title: target }), stopNarrow),
         el(
           "div",
-          "narrow-row-meta muted",
-          el("span", "truncate", channel),
-          el("span", "meta-sep"),
-          el("span", "mono", "↓ " + bytes(flow.download)),
-          el("span", "meta-sep"),
-          el("span", "mono", "↑ " + bytes(flow.upload)),
+          "narrow-row-meta narrow-flow-meta muted",
+          el("span", "truncate grow", channel),
+          el(
+            "span",
+            "narrow-flow-bytes mono",
+            el("span", "", "↓ " + bytes(flow.download)),
+            el("span", "", "↑ " + bytes(flow.upload)),
+          ),
         ),
       ),
     );

@@ -1111,6 +1111,7 @@ impl<E: EngineAdapter> VoboCore<E> {
                         }
                     }
                 }
+                self.humanize_flows(&mut flows);
                 return Ok(CoreReply::Flows(flows));
             }
             CoreCommand::Flows => {
@@ -1123,10 +1124,61 @@ impl<E: EngineAdapter> VoboCore<E> {
                         }
                     }
                 }
+                self.humanize_flows(&mut flows);
                 return Ok(CoreReply::Flows(flows));
             }
         }
         Ok(CoreReply::Status(Box::new(self.status())))
+    }
+    fn humanize_flows(&self, flows: &mut [FlowEntry]) {
+        let node_names: BTreeMap<&str, &str> = self
+            .active
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.name.as_str()))
+            .collect();
+        let channels: Vec<(&str, &str, String, String, String, String)> = self
+            .active
+            .config
+            .residential_channels
+            .iter()
+            .map(|ch| {
+                (
+                    ch.id.as_str(),
+                    ch.name.as_str(),
+                    crate::rules::data(&ch.id),
+                    format!("probe-{}", ch.id),
+                    format!("chain-{}-", ch.id),
+                    format!("via-{}-", ch.id),
+                )
+            })
+            .collect();
+        for flow in flows {
+            let mut mapped: Vec<String> = Vec::with_capacity(flow.chains.len());
+            for raw in &flow.chains {
+                let label = if let Some(name) = node_names.get(raw.as_str()) {
+                    (*name).to_string()
+                } else if let Some(found) = channels.iter().find_map(|(_, ch_name, data, probe, chain_pfx, via_pfx)| {
+                    if raw == data || raw == probe {
+                        Some((*ch_name).to_string())
+                    } else if let Some(rest) = raw.strip_prefix(via_pfx.as_str()) {
+                        Some(node_names.get(rest).copied().unwrap_or(rest).to_string())
+                    } else if raw.starts_with(chain_pfx.as_str()) {
+                        Some((*ch_name).to_string())
+                    } else {
+                        None
+                    }
+                }) {
+                    found
+                } else {
+                    raw.clone()
+                };
+                if mapped.last().is_none_or(|prev| prev != &label) {
+                    mapped.push(label);
+                }
+            }
+            flow.chains = mapped;
+        }
     }
     fn node_infos(&self) -> Vec<NodeInfo> {
         let t = now();
@@ -2227,6 +2279,56 @@ mod tests {
         assert!(!core.status.default_channel.locked);
         assert_eq!(core.status.default_channel.current_node.as_deref(), Some("jp1"));
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn humanize_flows_maps_internal_ids_and_dedups_channels() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        let node_id = "n".to_string() + &"a".repeat(64);
+        core.active.nodes.push(ProxyNode {
+            id: node_id.clone(),
+            name: "SG-01".into(),
+            ..Default::default()
+        });
+        core.active.config.residential_channels.push(ResidentialChannelConfig {
+            id: "res-us-1".into(),
+            name: "Home US".into(),
+            ..Default::default()
+        });
+        let mut flows = vec![
+            FlowEntry {
+                id: "1".into(),
+                chains: vec![node_id.clone(), "default".into()],
+                ..Default::default()
+            },
+            FlowEntry {
+                id: "2".into(),
+                chains: vec![
+                    format!("via-res-us-1-{node_id}"),
+                    format!("chain-res-us-1-{node_id}"),
+                    "data-res-us-1".into(),
+                ],
+                ..Default::default()
+            },
+            FlowEntry {
+                id: "3".into(),
+                chains: vec!["chain-res-us-1-exit".into(), "probe-res-us-1".into()],
+                ..Default::default()
+            },
+            FlowEntry {
+                id: "4".into(),
+                chains: vec!["DIRECT".into()],
+                ..Default::default()
+            },
+        ];
+        core.humanize_flows(&mut flows);
+        assert_eq!(flows[0].chains, vec!["SG-01", "default"]);
+        assert_eq!(flows[1].chains, vec!["SG-01", "Home US"]);
+        assert_eq!(flows[2].chains, vec!["Home US"]);
+        assert_eq!(flows[3].chains, vec!["DIRECT"]);
         Ok(())
     }
 }
