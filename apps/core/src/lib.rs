@@ -11,8 +11,8 @@ pub mod selector;
 pub mod store;
 pub mod subscription;
 pub mod sysproxy;
-pub use runtime::ZeluCore;
-pub use zelu_proto as proto;
+pub use runtime::VoboCore;
+pub use vobo_proto as proto;
 fn now() -> u64 {
     std::time::UNIX_EPOCH
         .elapsed()
@@ -20,7 +20,7 @@ fn now() -> u64 {
         .as_secs()
 }
 /// Installs ring as the process-wide rustls provider unless the host chose one.
-/// rustls 0.23.48+ deprecates ring for lacking post-quantum key exchange. Zelu
+/// rustls 0.23.48+ deprecates ring for lacking post-quantum key exchange. Vobo
 /// uses rustls only for control-plane fetches; proxied traffic runs in mihomo.
 pub fn install_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {

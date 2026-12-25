@@ -2,18 +2,18 @@
 use anyhow::Result;
 use std::{net::TcpListener, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use zelu_core::{compiler::*, controller::Controller, engine::*, healer::confirm, proto::*};
+use vobo_core::{compiler::*, controller::Controller, engine::*, healer::confirm, proto::*};
 #[cfg(unix)]
 #[tokio::test]
 async fn private_runtime_controller() -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    use zelu_core::{ZeluCore, controller::Endpoint, store::Store};
+    use vobo_core::{VoboCore, controller::Endpoint, store::Store};
     let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
         return Ok(());
     };
     let tmp = tempfile::tempdir()?;
     let runtime = tmp.path().join("run");
-    let mut core = ZeluCore::new_with_runtime(
+    let mut core = VoboCore::new_with_runtime(
         Store::new(tmp.path())?,
         SubprocessEngine::new(binary, &runtime),
         Topology::MultiProcess,
@@ -23,6 +23,7 @@ async fn private_runtime_controller() -> Result<()> {
     c.default_channel.enabled = true;
     c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     core.apply(c).await?;
+    core.start().await?;
     assert_eq!(runtime.metadata()?.permissions().mode() & 0o777, 0o700);
     let socket = std::fs::read_dir(&runtime)?
         .collect::<std::io::Result<Vec<_>>>()?
@@ -175,13 +176,13 @@ async fn source_acl_and_authentication() -> Result<()> {
 
 #[tokio::test]
 async fn offline_mrs_providers() -> Result<()> {
-    use zelu_core::{ZeluCore, store::Store};
+    use vobo_core::{VoboCore, store::Store};
     let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
         return Ok(());
     };
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
-    let baseline = if let Some(dir) = std::env::var_os("ZELU_TEST_RULES") {
+    let baseline = if let Some(dir) = std::env::var_os("VOBO_TEST_RULES") {
         dir.into()
     } else {
         let dir = tmp.path().join("fixture");
@@ -210,7 +211,7 @@ async fn offline_mrs_providers() -> Result<()> {
     };
     let runtime = tmp.path().join("run");
     let engine = SubprocessEngine::new(binary, &runtime);
-    let mut core = ZeluCore::new_with_runtime(
+    let mut core = VoboCore::new_with_runtime(
         Store::new(&state)?,
         engine,
         Topology::MultiProcess,
@@ -222,6 +223,7 @@ async fn offline_mrs_providers() -> Result<()> {
     c.default_channel.enabled = true;
     c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     core.apply(c.clone()).await?;
+    core.start().await?;
     assert!(!runtime.join("default/config.yaml").exists());
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = target.local_addr()?;
@@ -237,8 +239,8 @@ async fn offline_mrs_providers() -> Result<()> {
 /// No system proxy, external speed test or real subscription is involved.
 #[tokio::test]
 async fn local_two_kernel_forwarding() -> Result<()> {
-    use zelu_core::{
-        ZeluCore,
+    use vobo_core::{
+        VoboCore,
         selector::Selector,
         store::{SELECTED, Store},
     };
@@ -282,7 +284,7 @@ async fn local_two_kernel_forwarding() -> Result<()> {
     c.default_channel.port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let store = Store::encrypted(tmp.path().join("state"), [3; 32])?;
     let open = || {
-        ZeluCore::new_with_runtime(
+        VoboCore::new_with_runtime(
             store.clone(),
             SubprocessEngine::new(&binary, tmp.path().join("down")),
             Topology::MultiProcess,

@@ -1,21 +1,34 @@
 import { icon } from "./icons.js";
 
 let active = null;
+const closeListeners = new Set();
 
 export function isPopoverOpen() {
   return active !== null;
 }
 
+export function onPopoverClose(fn) {
+  closeListeners.add(fn);
+  return () => closeListeners.delete(fn);
+}
+
 export function closePopoverMenu() {
   if (!active) return;
-  active.cleanup();
-  active.anchor.setAttribute("aria-expanded", "false");
-  active.el.remove();
+  const current = active;
   active = null;
+  current.cleanup();
+  current.anchor.setAttribute("aria-expanded", "false");
+  current.el.remove();
+  if (closeListeners.size) {
+    const fns = [...closeListeners];
+    queueMicrotask(() => {
+      for (const fn of fns) fn();
+    });
+  }
 }
 
 /**
- * Anchored dropdown popover menu (icon + label), shared across Client and Web Admin.
+ * Anchored dropdown popover menu (icon + label), shared across desktop and Android clients.
  * @param {HTMLButtonElement} anchor
  * @param {Array<{sep: true} | {icon: string, label: string, danger?: boolean, active?: boolean, onSelect: () => void}>} entries
  */

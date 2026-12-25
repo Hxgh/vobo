@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zelu_proto::*;
+use vobo_proto::*;
 pub type Samples = BTreeMap<String, u32>;
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Selector {
     pub current: Option<String>,
+    pub pinned: Option<String>,
     since: u64,
     streak: u32,
     cooldown: BTreeMap<String, (u32, u64)>,
@@ -69,6 +71,32 @@ pub fn pool<'a>(
     }
 }
 impl Selector {
+    pub fn since(&self) -> u64 {
+        self.since
+    }
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+    pub fn cooldown_count(&self, now: u64) -> usize {
+        self.cooldown.values().filter(|(_, until)| *until > now).count()
+    }
+    pub fn cooldown_remaining(&self, id: &str, now: u64) -> u64 {
+        self.cooldown
+            .get(id)
+            .map_or(0, |(_, until)| until.saturating_sub(now))
+    }
+    pub fn dwell_remaining(&self, now: u64, p: &SelectionPolicy) -> u64 {
+        if self.current.is_none() {
+            return 0;
+        }
+        p.min_dwell_secs
+            .saturating_sub(now.saturating_sub(self.since))
+    }
+    pub(crate) fn set_current(&mut self, id: String, now: u64) {
+        self.streak = 0;
+        self.current = Some(id);
+        self.since = now;
+    }
     pub fn ready(&self, id: &str, now: u64) -> bool {
         self.cooldown.get(id).is_none_or(|(_, until)| *until <= now)
     }
@@ -111,6 +139,16 @@ impl Selector {
         p: &SelectionPolicy,
         now: u64,
     ) -> Option<String> {
+        if let Some(pinned) = self.pinned.as_ref()
+            && ranked.iter().any(|n| &n.id == pinned)
+        {
+            self.streak = 0;
+            if self.current.as_ref() != Some(pinned) {
+                self.current = Some(pinned.clone());
+                self.since = now;
+            }
+            return self.current.clone();
+        }
         let best = ranked.first().map(|n| n.id.clone());
         if let Some(old) = self.current.as_ref()
             && ranked.iter().any(|n| &n.id == old)

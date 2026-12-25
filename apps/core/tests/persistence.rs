@@ -4,7 +4,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
-use zelu_core::{diagnostics::Diagnostics, proto::*, store::*, subscription::refresh, sysproxy::*};
+use vobo_core::{diagnostics::Diagnostics, proto::*, store::*, subscription::refresh, sysproxy::*};
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Snapshot>>);
 impl SystemSettings for Fake {

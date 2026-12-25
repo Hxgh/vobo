@@ -3,6 +3,6 @@
     "beforeBuildCommand": "pnpm exec vite build --config src-tauri/mobile/vite.config.ts",
     "frontendDist": "../dist/android"
   },
-  "app": { "windows": [{ "label": "main", "title": "Zelu" }] },
+  "app": { "windows": [{ "label": "main", "title": "Vobo" }] },
   "bundle": { "externalBin": [], "resources": [] }
 }

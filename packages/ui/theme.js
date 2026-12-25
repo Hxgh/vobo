@@ -14,7 +14,7 @@ function preference(key, values, render) {
   return { get: () => value, set, apply };
 }
 
-export function createTheme(key = "zelu_theme") {
+export function createTheme(key = "vobo_theme") {
   const media = window.matchMedia("(prefers-color-scheme: dark)");
   const theme = preference(key, ["system", "light", "dark"], value => {
     const root = document.documentElement;
@@ -26,7 +26,7 @@ export function createTheme(key = "zelu_theme") {
   return { ...theme, destroy: () => media.removeEventListener("change", sync) };
 }
 
-export function createScale(key = "zelu_scale") {
+export function createScale(key = "vobo_scale") {
   return preference(key, ["md", "sm", "lg"], value => {
     document.documentElement.dataset.scale = value;
   });

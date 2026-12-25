@@ -20,47 +20,73 @@ function report(e: unknown) {
   error.textContent = String(e);
 }
 window.addEventListener("unhandledrejection", (e) => report(e.reason));
+
 async function boot() {
   const prefs = await invoke<Preferences>("get_preferences");
   const i18n = createI18n();
   const win = getCurrentWindow();
+  const syncLocale = () => {
+    document.title = i18n.t("brand");
+    void win.setTitle(document.title).catch(report);
+    void invoke("set_locale", { locale: i18n.getLocale() }).catch(() => {});
+  };
   function apply(p: Preferences) {
     Object.assign(prefs, p);
     i18n.setLocale(p.language);
-    document.title = i18n.t("brand");
     document.documentElement.dataset.scale = p.scale;
     applyHeaderStyle(p.header);
     applyTheme(p.theme);
-    void win.setTitle(document.title).catch(report);
     void win.setTheme(p.theme === "system" ? null : p.theme).catch(report);
+    syncLocale();
   }
   apply(prefs);
   const offTheme = watchSystemTheme(() => applyTheme(prefs.theme));
   const main = el("main");
   const header = topbar(
     i18n.t,
-    () => workspace.power(),
+    () => workspace.recheck(),
+    () => workspace.toggleCore(),
     () => workspace.diagnostics(),
-    () => dialog.open(),
+    (section) => dialog.open(section),
   );
   root.replaceChildren(header.bar, error, main);
-  const offWindow = windowChrome(header.bar);
+  const winChrome = windowChrome(header.bar, i18n.t);
   const offError = await listen<string>("desk-error", (e) => report(e.payload));
   const workspace = await createWorkspace({
     root: main,
     t: i18n.t,
     transport,
     systemProxy: true,
+    hasSettings: true,
+    canCameraScan: false,
     onChange: header.draw,
   });
-  const dialog = settings(i18n.t, prefs, apply, workspace.network);
-  const offLanguage = i18n.onChange(() => workspace.refreshLanguage());
+  const dialog = settings(
+    i18n.t,
+    prefs,
+    apply,
+    {
+      network: workspace.network,
+      getConfig: workspace.getConfig,
+      commit: workspace.commit,
+      refresh: workspace.refresh,
+      addSubscription: workspace.addSubscription,
+      editSubscription: workspace.editSubscription,
+    },
+    header.setUpdate,
+  );
+  const offLanguage = i18n.onChange(() => {
+    syncLocale();
+    winChrome.refreshLanguage();
+    workspace.refreshLanguage();
+    dialog.refreshLanguage();
+  });
   window.addEventListener(
     "pagehide",
     () => {
       offLanguage();
       offTheme();
-      offWindow();
+      winChrome.destroy();
       offError();
       dialog.destroy();
       workspace.destroy();

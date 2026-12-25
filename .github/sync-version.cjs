@@ -7,12 +7,10 @@ function replace(path, pattern) {
   if (!pattern.test(source)) throw Error("Missing version in " + path);
   fs.writeFileSync(path, source.replace(pattern, (_, prefix) => prefix + '"' + version + '"'));
 }
-const packages = /^(name = "zelu-(?:core|proto|server|desk)"\r?\nversion = )"[^"]+"/gm;
+const packages = /^(name = "vobo-(?:core|proto|desk)"\r?\nversion = )"[^"]+"/gm;
 replace("Cargo.toml", /^(version = )"[^"]+"/m);
 replace("Cargo.lock", packages);
-if (!process.argv.includes("--server")) {
-  const dir = "apps/desk/src-tauri/";
-  replace(dir + "Cargo.toml", /^(version = )"[^"]+"/m);
-  replace(dir + "Cargo.lock", packages);
-  replace(dir + "tauri.conf.json", /^(\s*"version":\s*)"[^"]+"/m);
-}
+const dir = "apps/desk/src-tauri/";
+replace(dir + "Cargo.toml", /^(version = )"[^"]+"/m);
+replace(dir + "Cargo.lock", packages);
+replace(dir + "tauri.conf.json", /^(\s*"version":\s*)"[^"]+"/m);

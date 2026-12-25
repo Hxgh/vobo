@@ -1,9 +1,11 @@
 [package]
-name = "tauri-plugin-zelu"
+name = "tauri-plugin-vobo"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-links = "tauri-plugin-zelu"
+license = "MIT"
+repository = "https://github.com/Hxgh/vobo"
+links = "tauri-plugin-vobo"
 
 [dependencies]
 tauri = { version = "2", default-features = false }

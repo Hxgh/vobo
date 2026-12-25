@@ -15,11 +15,6 @@ on:
         required: false
         default: true
         type: boolean
-      push_docker:
-        description: "Push multi-arch Server image to GHCR"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -33,9 +28,8 @@ jobs:
       version: ${{ steps.info.outputs.version }}
       bundle_version: ${{ steps.info.outputs.bundle_version }}
       prerelease: ${{ steps.info.outputs.prerelease }}
+      should_publish: ${{ steps.info.outputs.should_publish }}
       repo: ${{ steps.info.outputs.repo }}
-      image: ${{ steps.info.outputs.image }}
-      docker_tags: ${{ steps.info.outputs.docker_tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Safety gate
@@ -54,10 +48,11 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
           REPO_NAME: ${{ github.event.repository.name }}
           RUN_NUMBER: ${{ github.run_number }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          BUILD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           repo_lower="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
-          owner_lower="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           if [[ "$EVENT_NAME" == "push" ]]; then
             tag="$REF_NAME"
           elif [[ -n "$INPUT_TAG" ]]; then
@@ -75,21 +70,30 @@ jobs:
           fi
           bundle_version="${version%%-*}"
           prerelease="false"
-          image="ghcr.io/${owner_lower}/${repo_lower}-server"
-          docker_tags="${image}:${tag}"
           if [[ "$tag" == *-* ]]; then
             prerelease="true"
-          else
-            docker_tags="${docker_tags},${image}:latest"
+          fi
+          should_publish="true"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_RELEASE" != "true" ]]; then
+            should_publish="false"
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+            tag_refs="$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}")"
+            if [[ -n "$tag_refs" ]]; then
+              existing_sha="$(printf '%s\n' "$tag_refs" | awk '$2 ~ /\^\{\}$/ { peeled=$1 } $2 !~ /\^\{\}$/ { direct=$1 } END { print (peeled != "" ? peeled : direct) }')"
+              if [[ "$existing_sha" != "$BUILD_SHA" ]]; then
+                echo "Tag $tag already exists and points to $existing_sha, not $BUILD_SHA" >&2
+                exit 1
+              fi
+            fi
           fi
           {
             echo "tag=$tag"
             echo "version=$version"
             echo "bundle_version=$bundle_version"
             echo "prerelease=$prerelease"
+            echo "should_publish=$should_publish"
             echo "repo=$repo_lower"
-            echo "image=$image"
-            echo "docker_tags=$docker_tags"
           } >> "$GITHUB_OUTPUT"
 
   desktop-windows:
@@ -179,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-release
-          app_path="apps/desk/src-tauri/target/release/bundle/macos/Zelu.app"
+          app_path="apps/desk/src-tauri/target/release/bundle/macos/Vobo.app"
           if [[ -n "$APPLE_TEAM_ID" && -n "$APPLE_SIGN_ID" && -n "$APPLE_CERT_P12_BASE64" && -n "$APPLE_CERT_PASSWORD" && -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
             keychain="$RUNNER_TEMP/signing.keychain-db"
             kc_pass="$(openssl rand -base64 24)"
@@ -192,7 +196,7 @@ jobs:
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
             security list-keychains -d user -s "$keychain" login.keychain-db
             APPLE_SIGNING_IDENTITY="$APPLE_SIGN_ID" bash scripts/build-macos.sh
-            notary_zip="$RUNNER_TEMP/zelu-notary.zip"
+            notary_zip="$RUNNER_TEMP/vobo-notary.zip"
             ditto -c -k --sequesterRsrc --keepParent "$app_path" "$notary_zip"
             xcrun notarytool submit "$notary_zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
             xcrun stapler staple "$app_path"
@@ -207,10 +211,10 @@ jobs:
           dmg_stage="$RUNNER_TEMP/dmg-stage"
           rm -rf "$dmg_stage" "$dmg_out" "$tar_out"
           mkdir -p "$dmg_stage"
-          ditto "$app_path" "$dmg_stage/Zelu.app"
-          COPYFILE_DISABLE=1 tar -C "$dmg_stage" -czf "$tar_out" Zelu.app
+          ditto "$app_path" "$dmg_stage/Vobo.app"
+          COPYFILE_DISABLE=1 tar -C "$dmg_stage" -czf "$tar_out" Vobo.app
           ln -s /Applications "$dmg_stage/Applications"
-          hdiutil create -volname "Zelu" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"
+          hdiutil create -volname "Vobo" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"
           rm -rf "$dmg_stage"
       - name: Cleanup temporary keychain
         if: always()
@@ -276,20 +280,46 @@ jobs:
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASS" && -n "$ANDROID_KEY_ALIAS" ]]; then
             ks="$RUNNER_TEMP/release.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks"
-            export ZELU_ANDROID_KEYSTORE="$ks"
-            export ZELU_ANDROID_KEYSTORE_PASS="$ANDROID_KEYSTORE_PASS"
-            export ZELU_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            export ZELU_ANDROID_KEY_PASS="${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}"
+            export VOBO_ANDROID_KEYSTORE="$ks"
+            export VOBO_ANDROID_KEYSTORE_PASS="$ANDROID_KEYSTORE_PASS"
+            export VOBO_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            export VOBO_ANDROID_KEY_PASS="${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}"
             bash scripts/build-android.sh --target aarch64
             apk_path="$(find "$apk_dir" -type f -name '*-release.apk' | sort | head -n 1)"
             [[ -n "$apk_path" ]] || { echo "Signed release APK not found" >&2; exit 1; }
             cp "$apk_path" "dist-release/${REPO}_${VERSION}_android-arm64.apk"
-          else
+          elif [[ "${{ needs.meta.outputs.prerelease }}" == "true" || "${{ needs.meta.outputs.should_publish }}" != "true" ]]; then
             bash scripts/build-android.sh --debug --target aarch64
             apk_path="$(find "$apk_dir" -type f -name '*-debug.apk' | sort | head -n 1)"
             [[ -n "$apk_path" ]] || { echo "Debug APK not found" >&2; exit 1; }
             cp "$apk_path" "dist-release/${REPO}_${VERSION}_android-arm64-debug.apk"
+          else
+            echo "Stable published releases require Android signing secrets; refusing debug APK fallback." >&2
+            exit 1
           fi
+      - name: Bundle GPL-3.0 corresponding upstream sources
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mihomo_ver="$(awk -F= '/^version=/{print $2; exit}' scripts/fetch-mihomo.sh)"
+          rules_commit="$(awk -F= '/^commit=/{print $2; exit}' scripts/fetch-rules.sh)"
+          [[ -n "$mihomo_ver" && -n "$rules_commit" ]] || { echo "Missing pinned mihomo/rules version" >&2; exit 1; }
+          gpl_stage="$(mktemp -d)"
+          trap 'rm -rf "$gpl_stage"' EXIT
+          pkg_dir="$gpl_stage/vobo-${TAG}-gpl-sources"
+          mkdir -p "$pkg_dir/upstream" "$pkg_dir/android-core" "$pkg_dir/go-mod-cache"
+          cp LICENSES/GPL-3.0.txt THIRD_PARTY_NOTICES.md "$pkg_dir/"
+          cp apps/android-core/go.mod apps/android-core/go.sum "$pkg_dir/android-core/"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3             "https://github.com/MetaCubeX/mihomo/archive/refs/tags/${mihomo_ver}.tar.gz"             -o "$pkg_dir/upstream/mihomo-${mihomo_ver}.tar.gz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3             "https://github.com/MetaCubeX/meta-rules-dat/archive/${rules_commit}.tar.gz"             -o "$pkg_dir/upstream/meta-rules-dat-${rules_commit}.tar.gz"
+          (
+            cd apps/android-core
+            GOMODCACHE="$gpl_stage/tmp-gomod" go mod download
+          )
+          cp -R "$gpl_stage/tmp-gomod/cache/download" "$pkg_dir/go-mod-cache/"
+          tar -C "$gpl_stage" -czf "dist-release/vobo-${TAG}-gpl-sources.tar.gz" "vobo-${TAG}-gpl-sources"
+          test -s "dist-release/vobo-${TAG}-gpl-sources.tar.gz"
       - name: Cleanup keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
@@ -298,54 +328,15 @@ jobs:
           name: release-android
           path: dist-release/*
 
-  server-docker:
-    name: Server Docker Image (GHCR)
-    needs: meta
-    if: github.event_name == 'push' || inputs.push_docker
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Sync server and core versions
-        env:
-          BUNDLE_VERSION: ${{ needs.meta.outputs.version }}
-        run: node .github/sync-version.cjs --server
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build & push multi-arch server image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-        with:
-          context: .
-          file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ needs.meta.outputs.docker_tags }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
-            org.opencontainers.image.licenses=MIT
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
   publish:
     name: Publish GitHub Release
-    needs: [meta, desktop-windows, desktop-macos, mobile-android, server-docker]
+    needs: [meta, desktop-windows, desktop-macos, mobile-android]
     if: >-
       always() &&
       needs.meta.result == 'success' &&
       needs.desktop-windows.result == 'success' &&
       needs.desktop-macos.result == 'success' &&
       needs.mobile-android.result == 'success' &&
-      (needs.server-docker.result == 'success' || needs.server-docker.result == 'skipped') &&
       (github.event_name == 'push' || inputs.publish_release)
     runs-on: ubuntu-latest
     permissions:
@@ -359,38 +350,64 @@ jobs:
           pattern: release-*
           path: release-assets
           merge-multiple: true
+      - name: Archive Vobo repository source and GPL-3.0 license
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          git archive --format=tar.gz --prefix="vobo-${TAG}-source/" -o "release-assets/vobo-${TAG}-source.tar.gz" HEAD
+          cp LICENSES/GPL-3.0.txt release-assets/GPL-3.0.txt
       - name: Generate checksums, latest.json & release body
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
-          PUSHED: ${{ needs.server-docker.result }}
-          IMAGE: ${{ needs.meta.outputs.image }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
           REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
-          prev_tag="$(git tag -l 'v*' --merged HEAD --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
-          if [[ -n "$prev_tag" ]]; then
-            changelog="$(git log --no-merges --pretty=format:'- %s' "${prev_tag}..HEAD" | head -n 40 || true)"
-          else
-            changelog="$(git log --no-merges --pretty=format:'- %s' -n 20 || true)"
-          fi
+          changelog="$(node --input-type=module - <<'JS'
+          import fs from 'node:fs';
+          const ver = process.env.VERSION || '';
+          const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const text = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
+          const re = new RegExp(`^## \\[${escaped}\\](?:\\s.*)?$`, 'm');
+          const m = re.exec(text);
+          if (m) {
+            const rest = text.slice(m.index + m[0].length).replace(/^\r?\n/, '');
+            const next = rest.search(/^## \[/m);
+            const section = (next === -1 ? rest : rest.slice(0, next)).trim();
+            if (section) process.stdout.write(section);
+          }
+          JS
+          )"
           if [[ -z "$changelog" ]]; then
-            changelog="- Maintenance and stability updates"
+            prev_tag="$(git tag -l 'v*' --merged HEAD --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+            if [[ -n "$prev_tag" ]]; then
+              changelog="$(git log --no-merges --pretty=format:'- %s' "${prev_tag}..HEAD" | head -n 40 || true)"
+            else
+              changelog="- 详见仓库 CHANGELOG.md"
+            fi
           fi
-          export ZELU_CHANGELOG="$changelog"
+          export VOBO_CHANGELOG="$changelog"
 
           cd release-assets
           node --input-type=module - <<'JS'
           import fs from 'node:fs';
           import { createHash } from 'node:crypto';
-          const { TAG: tag, VERSION: version, REPO_FULL: repo } = process.env;
-          const notes = (process.env.ZELU_CHANGELOG || '').trim();
+          const { TAG: tag, VERSION: version, PRERELEASE: prereleaseRaw, REPO_FULL: repo } = process.env;
+          const prerelease = prereleaseRaw === 'true';
+          const notes = (process.env.VOBO_CHANGELOG || '').trim();
           if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || (tag !== 'v' + version && tag !== version)) {
             throw new Error('Invalid release repository or version');
           }
           const prefix = repo.split('/')[1].toLowerCase() + '_' + version;
           const platforms = {};
           const sums = [];
+          const requiredExtras = new Set([
+            `vobo-${tag}-source.tar.gz`,
+            `vobo-${tag}-gpl-sources.tar.gz`,
+            'GPL-3.0.txt',
+          ]);
+          const seenExtras = new Set();
           const map = {
             'windows-x86_64': '_windows-x64-setup.exe',
             'darwin-aarch64': '_macos-arm64.app.tar.gz',
@@ -403,6 +420,16 @@ jobs:
           for (const name of fs.readdirSync('.').sort()) {
             const file = fs.lstatSync(name);
             if (file.isFile() && (name === 'SHA256SUMS.txt' || name === 'latest.json')) continue;
+            if (requiredExtras.has(name)) {
+              if (!file.isFile() || !file.size) {
+                throw new Error('Empty or invalid compliance artifact: ' + name);
+              }
+              const hash = createHash('sha256');
+              for await (const chunk of fs.createReadStream(name)) hash.update(chunk);
+              sums.push(hash.digest('hex') + '  ' + name);
+              seenExtras.add(name);
+              continue;
+            }
             const keys = Object.keys(map).filter(k => name.endsWith(map[k]));
             if (!file.isFile() || !file.size || !keys.length || name !== prefix + map[keys[0]]) {
               throw new Error('Unexpected or empty release artifact: ' + name);
@@ -413,6 +440,19 @@ jobs:
             sums.push(sha256 + '  ' + name);
             const url = `https://github.com/${repo}/releases/download/${tag}/${name}`;
             for (const key of keys) platforms[key] = { url, sha256, size: file.size };
+          }
+          for (const extra of requiredExtras) {
+            if (!seenExtras.has(extra)) {
+              throw new Error('Missing compliance artifact: ' + extra);
+            }
+          }
+          if (!prerelease) {
+            if (platforms['android-aarch64-debug']) {
+              throw new Error('Stable releases cannot publish debug Android APK');
+            }
+            if (!platforms['android-aarch64']) {
+              throw new Error('Stable releases require signed Android APK');
+            }
           }
           if (!platforms['windows-x86_64'] ||
               !(platforms['android-aarch64'] || platforms['android-aarch64-debug']) ||
@@ -432,11 +472,13 @@ jobs:
           JS
 
           {
-            echo "## 择流 $TAG"
-            if [[ "$PUSHED" == success ]]; then
-              echo "Docker: \`${IMAGE}:${TAG}\` (linux/amd64, linux/arm64)"
+            echo "## 伏波 $TAG"
+            if [[ "$PRERELEASE" == "true" ]]; then
+              echo '下载后请核对 SHA256SUMS.txt。标有 unsigned 的 macOS 包未经公证，debug 为 Android 调试包。预发布版本内嵌版本号不含后缀，升级至同号正式版请手动下载安装。'
+            else
+              echo '下载后请核对 SHA256SUMS.txt。标有 unsigned 的 macOS 包未经公证，Android 为正式签名包。'
             fi
-            echo '下载后请核对 SHA256SUMS.txt。标有 unsigned 的 macOS 包未经公证，debug 为 Android 调试包。'
+            echo "开源合规：本 Release 随附 MIT/GPL-3.0 声明及对应源码包（vobo-${TAG}-source.tar.gz、vobo-${TAG}-gpl-sources.tar.gz 与 GPL-3.0.txt）。"
             echo
             echo "## 更新内容"
             echo "$changelog"

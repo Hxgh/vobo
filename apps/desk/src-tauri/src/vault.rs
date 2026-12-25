@@ -11,13 +11,13 @@ pub fn key(service: &str) -> KeyResult {
     match get_generic_password(service, "store") {
         Ok(bytes) => bytes
             .try_into()
-            .map_err(|_| "Invalid Zelu Keychain entry".into()),
+            .map_err(|_| "Invalid Vobo Keychain entry".into()),
         Err(e) if e.code() == -25300 => {
             let key = generate()?;
             set_generic_password(service, "store", &key)?;
             Ok(key)
         }
-        Err(e) => Err(format!("Cannot read Zelu Keychain entry: {e}").into()),
+        Err(e) => Err(format!("Cannot read Vobo Keychain entry: {e}").into()),
     }
 }
 
@@ -38,7 +38,7 @@ pub fn key(service: &str) -> KeyResult {
             return if valid {
                 Ok(key)
             } else {
-                Err("Invalid Zelu credential".into())
+                Err("Invalid Vobo credential".into())
             };
         }
         let err = std::io::Error::last_os_error();

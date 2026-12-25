@@ -11,20 +11,21 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::{Mutex, watch};
-use zelu_proto::*;
+use vobo_proto::*;
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     config: CoreConfig,
     nodes: Vec<ProxyNode>,
     samples: Samples,
 }
-pub struct ZeluCore<E: EngineAdapter = SubprocessEngine> {
+pub struct VoboCore<E: EngineAdapter = SubprocessEngine> {
     guard: Guard,
     engine: E,
     store: Store,
@@ -43,9 +44,11 @@ pub struct ZeluCore<E: EngineAdapter = SubprocessEngine> {
     generation: u64,
     force: bool,
     next_rules: u64,
+    rule_retries: usize,
+    rules_updated_at: Option<u64>,
     refresh_retries: BTreeMap<String, (u64, usize)>,
 }
-impl<E: EngineAdapter> ZeluCore<E> {
+impl<E: EngineAdapter> VoboCore<E> {
     pub fn new(store: Store, engine: E, topology: Topology) -> Result<Self> {
         let runtime = store.0.clone();
         Self::new_with_runtime(store, engine, topology, &runtime)
@@ -72,6 +75,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 "runtime must be a directory owned by the current user"
             );
             std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700))?;
+            cleanup_stale_sockets(runtime);
         }
         #[cfg(not(unix))]
         std::fs::create_dir_all(runtime)?;
@@ -96,6 +100,8 @@ impl<E: EngineAdapter> ZeluCore<E> {
             configs: watch::channel(active.config.clone()).0,
             generation: 0,
             next_rules: 0,
+            rule_retries: 0,
+            rules_updated_at: None,
             refresh_retries: BTreeMap::new(),
             force: false,
             active,
@@ -116,7 +122,10 @@ impl<E: EngineAdapter> ZeluCore<E> {
     /// use local-network rules and MATCH only, never nonexistent providers.
     pub fn set_rule_baseline(&mut self, dir: impl AsRef<std::path::Path>) -> Result<()> {
         ensure!(!self.started, "set rule baseline before starting");
-        self.compiler.rule_dir = Some(crate::rules::baseline(&self.store, dir.as_ref())?);
+        let installed = crate::rules::baseline(&self.store, dir.as_ref())?;
+        self.rules_updated_at =
+            file_mtime(&self.store.0.join(crate::rules::CURRENT)).or_else(|| file_mtime(&installed));
+        self.compiler.rule_dir = Some(installed);
         Ok(())
     }
     pub fn config(&self) -> &CoreConfig {
@@ -136,6 +145,43 @@ impl<E: EngineAdapter> ZeluCore<E> {
     }
     pub fn status(&self) -> CoreStatus {
         self.status.clone()
+    }
+    /// Projects human-readable node labels, selection metadata, and rule info for UI hosts.
+    pub fn display_status(&self) -> serde_json::Value {
+        let t = now();
+        let mut view = serde_json::json!(self.status);
+        let nodes = &self.active.nodes;
+        let label = |ch: &mut serde_json::Value, include_protocol: bool| {
+            if let Some(node) = nodes
+                .iter()
+                .find(|n| ch["current_node"].as_str() == Some(&n.id))
+            {
+                ch["current_node"] = serde_json::json!(node.name);
+                ch["region_name"] = serde_json::json!(node.region_name);
+                if include_protocol {
+                    ch["protocol"] = serde_json::json!(node.protocol);
+                }
+            }
+        };
+        label(&mut view["default_channel"], true);
+        if let Some(rows) = view["residential_channels"].as_array_mut() {
+            for row in rows {
+                label(row, false);
+            }
+        }
+        if let Some(ms) = self.status.default_channel.latency_ms {
+            view["default_channel"]["tier"] =
+                serde_json::json!(tier(ms, &self.active.config.policy));
+        }
+        view["default_channel"]["dwell_remaining_secs"] =
+            serde_json::json!(self.selector.dwell_remaining(t, &self.active.config.policy));
+        view["default_channel"]["degrade_streak"] = serde_json::json!(self.selector.streak());
+        view["default_channel"]["pinned_node_id"] = serde_json::json!(self.selector.pinned);
+        view["default_channel"]["cooldown_count"] =
+            serde_json::json!(self.selector.cooldown_count(t));
+        view["rules_updated_at"] = serde_json::json!(self.rules_updated_at);
+        view["rules_sets"] = serde_json::json!(crate::rules::SETS);
+        view
     }
     pub fn subscribe(&self) -> watch::Receiver<CoreStatus> {
         self.events.subscribe()
@@ -170,6 +216,8 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 return Err(e);
             }
             self.publish(last).await?;
+        } else if !self.started {
+            self.publish(self.active.clone()).await?;
         }
         Ok(())
     }
@@ -183,7 +231,13 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 !s.id.is_empty() && ids.insert(s.id.clone()),
                 "duplicate subscription"
             );
-            if let Some(entry) = cache.get(&s.id) {
+            let expected_hash = format!("{:x}", sha2::Sha256::digest(s.url.as_bytes()));
+            s.node_count = 0;
+            s.userinfo = None;
+            if let Some(entry) = cache
+                .get(&s.id)
+                .filter(|entry| entry.url_hash.as_deref().is_none_or(|h| h == expected_hash))
+            {
                 s.node_count = entry.nodes.len();
                 s.last_refresh = Some(entry.refreshed);
                 s.userinfo = entry.userinfo.clone();
@@ -192,14 +246,164 @@ impl<E: EngineAdapter> ZeluCore<E> {
         }
         let mut samples = self.active.samples.clone();
         samples.retain(|id, _| nodes.iter().any(|n| &n.id == id));
-        self.publish(Snapshot {
+        let next = Snapshot {
             config,
             nodes,
             samples,
-        })
-        .await?;
-        self.next_sample = 0;
+        };
+        let sub_changed = next.config.default_channel.active_subscription_id
+            != self.active.config.default_channel.active_subscription_id;
+        let regions_changed = next.config.default_channel.selected_regions
+            != self.active.config.default_channel.selected_regions;
+        let empty_policy_changed = next.config.default_channel.empty_region_policy
+            != self.active.config.default_channel.empty_region_policy;
+        let fallback_changed = next.config.default_channel.auto_fallback_subscriptions
+            != self.active.config.default_channel.auto_fallback_subscriptions;
+        let policy_changed = next.config.policy != self.active.config.policy;
+        let nodes_changed = next.nodes != self.active.nodes;
+        let old_sample_interval = self.active.config.policy.sample_interval_secs;
+        let clear_pin = !sub_changed
+            && self.selector.pinned.as_ref().is_some_and(|pinned| {
+                (regions_changed || !next.nodes.iter().any(|n| &n.id == pinned))
+                    && !pool(&next.config, &next.nodes, None, true)
+                        .iter()
+                        .any(|n| &n.id == pinned)
+            });
+        if !self.started && self.units.is_empty() {
+            let d = &next.config.default_channel;
+            if d.enabled && d.take_system_proxy {
+                ensure!(
+                    local_host(&d.listen_host) == "127.0.0.1" && d.auth.is_none(),
+                    "system proxy needs unauthenticated loopback"
+                );
+            }
+            self.compiler
+                .compile(&next.config, &next.nodes, &next.samples)?;
+            if sub_changed {
+                self.selector = Selector::default();
+                self.store.save(SELECTED, &self.selector)?;
+            } else if clear_pin {
+                self.selector.pinned = None;
+                self.store.save(SELECTED, &self.selector)?;
+            }
+            self.store.save(CONFIG, &next.config)?;
+            self.store.save(LKG, &next)?;
+            self.configs.send_replace(next.config.clone());
+            self.active = next;
+            self.notify(vec![]);
+            return Ok(());
+        }
+        let old_selector = self.selector.clone();
+        if sub_changed {
+            self.selector = Selector::default();
+        } else if clear_pin {
+            self.selector.pinned = None;
+        }
+        if let Err(e) = self.publish(next).await {
+            self.selector = old_selector;
+            return Err(e);
+        }
+        if sub_changed || clear_pin {
+            self.store.save(SELECTED, &self.selector)?;
+        }
+        let selection_changed = sub_changed
+            || regions_changed
+            || empty_policy_changed
+            || fallback_changed
+            || policy_changed
+            || nodes_changed
+            || clear_pin;
+        let mut need_sample = nodes_changed
+            || sub_changed
+            || fallback_changed
+            || self.active.config.policy.sample_interval_secs != old_sample_interval;
+        if self.started
+            && self.active.config.default_channel.enabled
+            && self.active.config.default_channel.mode != Mode::Direct
+            && (selection_changed || self.status.default_channel.locked)
+        {
+            need_sample |= self.reselect_default(now()).await;
+        }
+        if need_sample {
+            self.next_sample = 0;
+        }
         Ok(())
+    }
+    /// Immediately switch the default group using cached samples when regions or policies change.
+    /// Returns true when the allowed pool has candidates that still need a fresh delay sample.
+    async fn reselect_default(&mut self, now: u64) -> bool {
+        let Some(u) = self.units.iter().find(|u| u.id == "default") else {
+            return false;
+        };
+        let c = &self.active.config;
+        let d = &c.default_channel;
+        if !d.enabled || d.mode == Mode::Direct {
+            return false;
+        }
+        let ctrl = Controller::from(u);
+        let eligible = pool(c, &self.active.nodes, None, true);
+        let ranked = self
+            .selector
+            .rank(eligible.clone(), &self.active.samples, &c.policy, now);
+        let old_selector = self.selector.clone();
+        let old_current = old_selector.current.clone();
+        let selected = self
+            .selector
+            .choose(&ranked, &self.active.samples, &c.policy, now);
+        if ctrl
+            .select("default", selected.as_deref().unwrap_or("REJECT"))
+            .await
+            .is_err()
+        {
+            self.selector = old_selector;
+            self.status.default_channel = ChannelStatus {
+                id: "default".into(),
+                running: true,
+                locked: true,
+                locked_reason: Some(DiagnosticLayer::Engine),
+                ..Default::default()
+            };
+            self.notify(vec![DiagnosticLayer::Engine]);
+            return true;
+        }
+        if let Some(old_id) = &old_current
+            && selected.is_none()
+        {
+            close_chains(&ctrl, old_id).await;
+        }
+        if self.selector.current != old_current {
+            let _ = self.store.save(SELECTED, &self.selector);
+        }
+        let (locked, locked_reason, latency_ms, need_sample) = match selected.as_ref() {
+            Some(id) => (false, None, self.active.samples.get(id).copied(), false),
+            None => {
+                let reason = if eligible.is_empty() {
+                    Some(if self.active.nodes.is_empty() {
+                        DiagnosticLayer::Subscription
+                    } else {
+                        DiagnosticLayer::Transit
+                    })
+                } else {
+                    None
+                };
+                (true, reason, None, !eligible.is_empty())
+            }
+        };
+        self.status.default_channel = ChannelStatus {
+            id: "default".into(),
+            running: true,
+            locked,
+            locked_reason: locked_reason.clone(),
+            latency_ms,
+            current_node: selected,
+            ..Default::default()
+        };
+        if let Some(reason) = locked_reason {
+            self.notify(vec![reason]);
+        } else {
+            self.events.send_replace(self.status.clone());
+        }
+        need_sample
     }
     async fn publish(&mut self, next: Snapshot) -> Result<()> {
         let c = &next.config;
@@ -210,7 +414,10 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 "system proxy needs unauthenticated loopback"
             );
         }
-        let units = self.compiler.compile(c, &next.nodes, &next.samples)?;
+        let mut units = self.compiler.compile(c, &next.nodes, &next.samples)?;
+        if self.compiler.topology == Topology::MultiProcess {
+            self.preserve_residential_units(&next, &mut units, now());
+        }
         let old_port = self.guard.port();
         let store = &self.store;
         let result = healer::publish(
@@ -234,6 +441,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
             self.next_sample = 0;
             for ch in &mut self.status.residential_channels {
                 ch.locked = true;
+                ch.locked_reason = Some(DiagnosticLayer::Engine);
             }
             if let Some(p) = old_port {
                 self.guard.enable(p)?
@@ -286,7 +494,13 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 }
             })
             .collect();
-        self.status.available_regions = region::counts(pool(c, &next.nodes, None, false));
+        let t = now();
+        self.status.available_regions = region::counts_with_samples(
+            pool(c, &next.nodes, None, false)
+                .into_iter()
+                .filter(|n| self.selector.ready(&n.id, t)),
+            &next.samples,
+        );
         if !d.enabled {
             self.status.default_channel = ChannelStatus::default();
         }
@@ -295,6 +509,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
             || self.next_rules == 0
         {
             self.next_rules = now().saturating_add(d.rule_update_interval_secs);
+            self.rule_retries = 0;
         }
         if *self.configs.borrow() != next.config {
             self.refresh_retries.retain(|id, _| {
@@ -303,6 +518,11 @@ impl<E: EngineAdapter> ZeluCore<E> {
                     .any(|s| &s.id == id && self.active.config.subscriptions.contains(s))
             });
             self.configs.send_replace(next.config.clone());
+        }
+        for old in &self.units {
+            if !units.iter().any(|u| u.endpoint == old.endpoint) {
+                remove_socket(&old.endpoint);
+            }
         }
         self.active = next;
         self.units = units;
@@ -314,7 +534,10 @@ impl<E: EngineAdapter> ZeluCore<E> {
         self.generation = self.generation.wrapping_add(1);
         let mut result = self.guard.restore();
         self.units.retain(|u| match self.engine.stop(&u.id) {
-            Ok(()) => false,
+            Ok(()) => {
+                remove_socket(&u.endpoint);
+                false
+            }
             Err(e) => {
                 if result.is_ok() {
                     result = Err(e);
@@ -326,6 +549,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
         self.started = false;
         self.status.default_channel = ChannelStatus::default();
         self.status.residential_channels.clear();
+        self.status.healthy_by_subscription.clear();
         self.notify(vec![]);
         result
     }
@@ -349,6 +573,9 @@ impl<E: EngineAdapter> ZeluCore<E> {
         };
         Ok(proxy)
     }
+    fn refresh_proxy_first(&self, proxy: Option<&str>) -> bool {
+        proxy.is_some() && self.active.config.policy.refresh_route == RefreshRoute::ProxyFirst
+    }
     pub async fn refresh(&mut self, id: &str) -> Result<()> {
         let c = &self.active.config;
         let source = c
@@ -357,15 +584,17 @@ impl<E: EngineAdapter> ZeluCore<E> {
             .find(|s| s.id == id)
             .context("unknown subscription")?;
         let proxy = self.healthy_proxy()?;
-        if let Err(e) =
-            subscription::refresh(&self.store, source, proxy.as_deref(), proxy.is_some()).await
-        {
-            let mut issues = vec![DiagnosticLayer::Subscription];
-            issues.extend(network_issues().await);
-            self.notify(issues);
-            return Err(e);
-        }
-        self.apply(c.clone()).await?;
+        let proxy_first = self.refresh_proxy_first(proxy.as_deref());
+        let entry = match subscription::download(source, proxy.as_deref(), proxy_first).await {
+            Ok(entry) => entry,
+            Err(e) => {
+                let mut issues = vec![DiagnosticLayer::Subscription];
+                issues.extend(network_issues().await);
+                self.notify(issues);
+                return Err(e);
+            }
+        };
+        self.install_subscription(id, entry).await?;
         self.refresh_retries.remove(id);
         Ok(())
     }
@@ -478,10 +707,16 @@ impl<E: EngineAdapter> ZeluCore<E> {
             {
                 close_chains(&ctrl, &old).await;
             }
+            let locked = selected.is_none() && c.default_channel.mode != Mode::Direct;
             self.status.default_channel = ChannelStatus {
                 id: "default".into(),
                 running: true,
-                locked: selected.is_none() && c.default_channel.mode != Mode::Direct,
+                locked,
+                locked_reason: locked.then_some(if nodes.is_empty() {
+                    DiagnosticLayer::Subscription
+                } else {
+                    DiagnosticLayer::Transit
+                }),
                 latency_ms: selected.as_ref().map(|id| samples[id]),
                 current_node: selected,
                 ..Default::default()
@@ -491,22 +726,142 @@ impl<E: EngineAdapter> ZeluCore<E> {
         if self.active.samples != samples {
             let mut next = self.active.clone();
             next.samples = samples;
-            if self
-                .compiler
-                .compile(&next.config, &next.nodes, &next.samples)?
-                != self.units
-            {
+            let next_units =
+                self.compiler
+                    .compile(&next.config, &next.nodes, &next.samples)?;
+            if next_units != self.units && self.needs_resample(&next_units, &next.samples, now) {
                 self.publish(next).await?;
             } else {
                 self.active.samples = next.samples;
             }
         }
-        self.status.available_regions = region::counts(
+        let mut healthy_by_sub: BTreeMap<String, usize> = self
+            .active
+            .config
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| (s.id.clone(), 0))
+            .collect();
+        for n in &self.active.nodes {
+            if self.active.samples.get(&n.id).is_some_and(|d| *d > 0)
+                && let Some(count) = healthy_by_sub.get_mut(&n.subscription_id)
+            {
+                *count += 1;
+            }
+        }
+        self.status.healthy_by_subscription = healthy_by_sub;
+        self.status.available_regions = region::counts_with_samples(
             pool(&self.active.config, &self.active.nodes, None, false)
                 .into_iter()
-                .filter(|n| self.active.samples.contains_key(&n.id)),
+                .filter(|n| {
+                    self.active.samples.get(&n.id).is_some_and(|&d| d > 0)
+                        && self.selector.ready(&n.id, now)
+                }),
+            &self.active.samples,
         );
         Ok(())
+    }
+    /// Keep running residential units intact across unrelated publishes (rules/mode/sysproxy edits)
+    /// when their exit, channel config, transit pool, and hop health did not change.
+    fn preserve_residential_units(&self, next: &Snapshot, units: &mut [ChannelUnit], now: u64) {
+        let old_cfg = &self.active.config;
+        let next_cfg = &next.config;
+        for unit in units.iter_mut() {
+            if unit.id == "default" {
+                continue;
+            }
+            let Some(old_unit) = self.units.iter().find(|u| u.id == unit.id) else {
+                continue;
+            };
+            if old_unit == unit {
+                continue;
+            }
+            let (Some(old_ch), Some(next_ch)) = (
+                old_cfg.residential_channels.iter().find(|c| c.id == unit.id),
+                next_cfg.residential_channels.iter().find(|c| c.id == unit.id),
+            ) else {
+                continue;
+            };
+            if old_ch != next_ch {
+                continue;
+            }
+            let old_exit = old_cfg.exits.iter().find(|e| e.id == old_ch.exit_id);
+            let next_exit = next_cfg.exits.iter().find(|e| e.id == next_ch.exit_id);
+            if old_exit != next_exit {
+                continue;
+            }
+            if pool(old_cfg, &self.active.nodes, Some(&old_ch.transit), true)
+                != pool(next_cfg, &next.nodes, Some(&next_ch.transit), true)
+            {
+                continue;
+            }
+            let old_probes: BTreeMap<&str, &Probe> = old_unit
+                .probes
+                .iter()
+                .map(|p| (p.id.as_str(), p))
+                .collect();
+            if !self.probes_need_resample(&old_probes, &unit.probes, &next.samples, now) {
+                *unit = old_unit.clone();
+            }
+        }
+    }
+    /// Avoid restarting healthy or in-flight probing residential units on latency jitter.
+    /// Only rebuild from fresh samples on cold start or after a locked probe has no viable hops left.
+    fn needs_resample(&self, next_units: &[ChannelUnit], samples: &Samples, now: u64) -> bool {
+        let current: BTreeMap<&str, &Probe> = self
+            .units
+            .iter()
+            .flat_map(|u| &u.probes)
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let next_probes: Vec<Probe> = next_units.iter().flat_map(|u| u.probes.iter().cloned()).collect();
+        self.probes_need_resample(&current, &next_probes, samples, now)
+    }
+    fn probes_need_resample(
+        &self,
+        current: &BTreeMap<&str, &Probe>,
+        next_probes: &[Probe],
+        samples: &Samples,
+        now: u64,
+    ) -> bool {
+        for next in next_probes {
+            let Some(old) = current.get(next.id.as_str()) else {
+                return true;
+            };
+            let old_hops: BTreeSet<&str> =
+                old.chains.values().filter_map(Option::as_deref).collect();
+            let next_hops: BTreeSet<&str> =
+                next.chains.values().filter_map(Option::as_deref).collect();
+            if old_hops == next_hops {
+                continue;
+            }
+            if old_hops.is_empty() && !next_hops.is_empty() {
+                return true;
+            }
+            let locked = self
+                .status
+                .residential_channels
+                .iter()
+                .find(|s| s.id == next.id)
+                .is_none_or(|s| s.locked);
+            if !locked {
+                continue;
+            }
+            let has_live_hop = old_hops.iter().any(|id| {
+                self.selector.ready(id, now)
+                    && self.active.nodes.iter().any(|n| n.id == *id)
+                    && samples.get(*id).is_some_and(|&d| d > 0)
+            });
+            let checked_failed = self
+                .checks
+                .get(&next.id)
+                .is_some_and(|(due, selected, _)| *due > 0 && selected.is_none());
+            if !has_live_hop || checked_failed {
+                return true;
+            }
+        }
+        false
     }
     async fn supervise(&mut self, now: u64) -> Result<(Vec<DiagnosticLayer>, BTreeSet<String>)> {
         let mut issues = vec![];
@@ -535,11 +890,13 @@ impl<E: EngineAdapter> ZeluCore<E> {
                     if u.probes.iter().any(|p| p.id == s.id) {
                         s.running = false;
                         s.locked = true;
+                        s.locked_reason = Some(DiagnosticLayer::Engine);
                     }
                 }
                 if u.id == "default" {
                     self.status.default_channel.running = false;
                     self.status.default_channel.locked = true;
+                    self.status.default_channel.locked_reason = Some(DiagnosticLayer::Engine);
                 }
             } else if self.backoff.get(&u.id).is_some_and(|b| now > b.next + 60) {
                 self.backoff.remove(&u.id);
@@ -580,12 +937,12 @@ impl<E: EngineAdapter> ZeluCore<E> {
             if generation != this.generation {
                 return Ok(());
             }
-            this.next_sample = now + 30;
+            let interval = this.active.config.policy.sample_interval_secs.max(10);
+            this.next_sample = now.saturating_add(interval);
             if this.choose(now, names, samples).await.is_err() {
                 issues.push(DiagnosticLayer::Engine);
             }
         }
-        let mut rates = tokio::task::JoinSet::new();
         let mut probes = vec![];
         {
             let mut guard = core.lock().await;
@@ -609,8 +966,6 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 if dead.contains(&u.id) {
                     continue;
                 }
-                let meter = Controller::from(u);
-                rates.spawn(async move { meter.traffic().await });
                 for p in &u.probes {
                     let (due, old, issue) = this.checks.entry(p.id.clone()).or_default();
                     if force || now >= *due {
@@ -635,12 +990,13 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 .iter_mut()
                 .find(|s| s.id == p.id)
                 .context("missing channel")?;
-            if let Ok((s, reason, selected)) = result
+            if let Ok((mut s, reason, selected)) = result
                 && ctrl
                     .select(&group, selected.as_deref().unwrap_or("REJECT"))
                     .await
                     .is_ok()
             {
+                s.locked_reason = s.locked.then_some(reason.clone()).flatten();
                 *status = s;
                 issues.extend(reason.clone());
                 this.checks.insert(
@@ -649,6 +1005,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 );
             } else {
                 status.locked = true;
+                status.locked_reason = Some(DiagnosticLayer::Engine);
                 this.checks.remove(&p.id);
                 issues.push(DiagnosticLayer::Engine);
                 if ctrl.select(&group, "REJECT").await.is_err() {
@@ -662,16 +1019,6 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 close_chains(&ctrl, &group).await;
             }
         }
-        let mut traffic = TrafficSnapshot {
-            timestamp: now,
-            ..Default::default()
-        };
-        while let Some(result) = rates.join_next().await {
-            if let Ok(Ok(t)) = result {
-                traffic.up += t.up;
-                traffic.down += t.down;
-            }
-        }
         if !issues.is_empty() {
             issues.extend(network_issues().await);
         }
@@ -680,7 +1027,6 @@ impl<E: EngineAdapter> ZeluCore<E> {
         if generation != this.generation {
             return Ok(());
         }
-        this.diagnostics.record(traffic);
         this.notify(issues);
         // One oldest-due source per scheduler cycle. Never let an obsolete
         // download write the shared cache after a stop, edit or manual refresh.
@@ -688,8 +1034,9 @@ impl<E: EngineAdapter> ZeluCore<E> {
             return Ok(());
         };
         let proxy = this.healthy_proxy()?;
+        let proxy_first = this.refresh_proxy_first(proxy.as_deref());
         drop(guard);
-        let downloaded = subscription::download(&source, proxy.as_deref(), proxy.is_some()).await;
+        let downloaded = subscription::download(&source, proxy.as_deref(), proxy_first).await;
         let mut guard = core.lock().await;
         let this = guard.borrow_mut();
         if generation != this.generation {
@@ -719,36 +1066,201 @@ impl<E: EngineAdapter> ZeluCore<E> {
             CoreCommand::Apply(c) => self.apply(*c).await?,
             CoreCommand::Refresh(id) => self.refresh(&id).await?,
             CoreCommand::Check => self.force = true,
-            CoreCommand::Traffic => return Ok(CoreReply::Traffic(self.diagnostics.history())),
+            CoreCommand::Traffic => {
+                if self.started && !self.units.is_empty() {
+                    let mut rates = tokio::task::JoinSet::new();
+                    for u in &self.units {
+                        if !self.engine.is_alive(&u.id) {
+                            continue;
+                        }
+                        let meter = Controller::from(u);
+                        rates.spawn(async move { meter.traffic().await });
+                    }
+                    if !rates.is_empty() {
+                        let mut traffic = TrafficSnapshot {
+                            timestamp: now(),
+                            ..Default::default()
+                        };
+                        while let Some(result) = rates.join_next().await {
+                            if let Ok(Ok(t)) = result {
+                                traffic.up = traffic.up.saturating_add(t.up);
+                                traffic.down = traffic.down.saturating_add(t.down);
+                            }
+                        }
+                        self.diagnostics.record(traffic);
+                    }
+                }
+                return Ok(CoreReply::Traffic(self.diagnostics.history()));
+            }
             CoreCommand::Logs => return Ok(CoreReply::Logs(self.diagnostics.logs())),
             CoreCommand::ClearLogs => {
                 self.clear_logs()?;
                 return Ok(CoreReply::Logs(vec![]));
             }
+            CoreCommand::Nodes => return Ok(CoreReply::Nodes(self.node_infos())),
+            CoreCommand::PinNode(node_id) => self.pin_node(node_id).await?,
+            CoreCommand::UpdateRules => self.update_rules_now().await?,
             CoreCommand::CloseFlow(id) => {
                 self.close_flow(&id).await?;
                 let mut flows = vec![];
                 for u in &self.units {
-                    flows.extend(Controller::from(u).connections().await?);
+                    match Controller::from(u).connections().await {
+                        Ok(items) => flows.extend(items),
+                        Err(e) => {
+                            let _ = self.diagnostics.log("warn", &e.to_string());
+                        }
+                    }
                 }
                 return Ok(CoreReply::Flows(flows));
             }
             CoreCommand::Flows => {
                 let mut flows = vec![];
                 for u in &self.units {
-                    flows.extend(Controller::from(u).connections().await?);
+                    match Controller::from(u).connections().await {
+                        Ok(items) => flows.extend(items),
+                        Err(e) => {
+                            let _ = self.diagnostics.log("warn", &e.to_string());
+                        }
+                    }
                 }
                 return Ok(CoreReply::Flows(flows));
             }
         }
         Ok(CoreReply::Status(Box::new(self.status())))
     }
+    fn node_infos(&self) -> Vec<NodeInfo> {
+        let t = now();
+        let c = &self.active.config;
+        let current = self.status.default_channel.current_node.as_deref();
+        let pinned = self.selector.pinned.as_deref();
+        let mut nodes: Vec<NodeInfo> = pool(c, &self.active.nodes, None, true)
+            .into_iter()
+            .map(|n| {
+                let latency_ms = self.active.samples.get(&n.id).copied().filter(|&ms| ms > 0);
+                let node_tier = latency_ms.map(|ms| tier(ms, &c.policy));
+                NodeInfo {
+                    id: n.id.clone(),
+                    subscription_id: n.subscription_id.clone(),
+                    name: n.name.clone(),
+                    region: n.region.clone(),
+                    region_name: n.region_name.clone(),
+                    protocol: n.protocol.clone(),
+                    multiplier: n.multiplier,
+                    latency_ms,
+                    tier: node_tier,
+                    cooldown_remaining_secs: self.selector.cooldown_remaining(&n.id, t),
+                    selected: current == Some(n.id.as_str()),
+                    pinned: pinned == Some(n.id.as_str()),
+                }
+            })
+            .collect();
+        let bucket = |n: &NodeInfo| -> u8 {
+            if n.selected {
+                0
+            } else if n.cooldown_remaining_secs == 0 && n.latency_ms.is_some() {
+                1
+            } else if n.cooldown_remaining_secs == 0 {
+                2
+            } else {
+                3
+            }
+        };
+        nodes.sort_by(|a, b| {
+            let ba = bucket(a);
+            ba.cmp(&bucket(b)).then_with(|| match ba {
+                1 => (
+                    a.tier.unwrap_or(usize::MAX),
+                    a.latency_ms.unwrap_or(u32::MAX),
+                    a.name.as_str(),
+                )
+                    .cmp(&(
+                        b.tier.unwrap_or(usize::MAX),
+                        b.latency_ms.unwrap_or(u32::MAX),
+                        b.name.as_str(),
+                    )),
+                2 => (a.region.as_str(), a.name.as_str()).cmp(&(b.region.as_str(), b.name.as_str())),
+                3 => (a.cooldown_remaining_secs, a.name.as_str())
+                    .cmp(&(b.cooldown_remaining_secs, b.name.as_str())),
+                _ => std::cmp::Ordering::Equal,
+            })
+        });
+        nodes
+    }
+    async fn pin_node(&mut self, node_id: Option<String>) -> Result<()> {
+        if let Some(ref id) = node_id {
+            ensure!(self.active.nodes.iter().any(|n| &n.id == id), "unknown node");
+        }
+        self.selector.pinned = node_id.clone();
+        self.store.save(SELECTED, &self.selector)?;
+        if self.started && self.active.config.default_channel.enabled {
+            let ctrl = self
+                .units
+                .iter()
+                .find(|u| u.id == "default")
+                .map(Controller::from);
+            if let Some(ctrl) = ctrl {
+                let t = now();
+                if let Some(id) = node_id {
+                    let c = &self.active.config;
+                    let eligible = pool(c, &self.active.nodes, None, true);
+                    let in_pool = eligible.iter().any(|n| n.id == id);
+                    let ranked = self
+                        .selector
+                        .rank(eligible, &self.active.samples, &c.policy, t);
+                    if !ranked.iter().any(|n| n.id == id) && in_pool {
+                        ctrl.select("default", &id).await?;
+                        self.selector.set_current(id.clone(), t);
+                        self.store.save(SELECTED, &self.selector)?;
+                        self.status.default_channel = ChannelStatus {
+                            id: "default".into(),
+                            running: true,
+                            locked: false,
+                            locked_reason: None,
+                            latency_ms: self.active.samples.get(&id).copied(),
+                            current_node: Some(id),
+                            ..Default::default()
+                        };
+                        self.force = true;
+                    } else {
+                        self.choose(t, vec![], self.active.samples.clone()).await?;
+                    }
+                } else {
+                    self.choose(t, vec![], self.active.samples.clone()).await?;
+                }
+            }
+        }
+        if self.started
+            && !self.status.default_channel.locked
+            && self.status.residential_channels.iter().all(|c| !c.locked)
+        {
+            self.notify(vec![]);
+        } else {
+            self.events.send_replace(self.status.clone());
+        }
+        Ok(())
+    }
+    async fn update_rules_now(&mut self) -> Result<()> {
+        let dir = self.compiler.rule_dir.clone().context("no rule baseline")?;
+        let root = dir.parent().context("missing rule root")?.to_owned();
+        let proxy = self.healthy_proxy()?;
+        let proxy_first = self.refresh_proxy_first(proxy.as_deref());
+        let candidate = crate::rules::download(&root, proxy.as_deref(), proxy_first).await?;
+        self.install_rules(candidate).await?;
+        self.rule_retries = 0;
+        self.next_rules =
+            now().saturating_add(self.active.config.default_channel.rule_update_interval_secs);
+        self.events.send_replace(self.status.clone());
+        Ok(())
+    }
     async fn install_rules(&mut self, candidate: tempfile::TempDir) -> Result<()> {
         let old = self.compiler.rule_dir.clone().context("no rule baseline")?;
         if crate::rules::SETS.iter().all(|name| {
             let file=format!("{name}.mrs");
             matches!((std::fs::read(old.join(&file)),std::fs::read(candidate.path().join(file))),(Ok(a),Ok(b)) if a==b)
-        }) {return Ok(());}
+        }) {
+            self.rules_updated_at = Some(now());
+            return Ok(());
+        }
         let version = uuid::Uuid::new_v4();
         let path = old.with_file_name(version.to_string());
         std::fs::rename(candidate.path(), &path)?;
@@ -789,8 +1301,11 @@ impl<E: EngineAdapter> ZeluCore<E> {
         if result.is_err() {
             self.compiler.rule_dir = Some(old);
             let _ = std::fs::remove_dir_all(path);
-        } else if old.file_name().is_some_and(|n| n != "baseline") {
-            let _ = std::fs::remove_dir_all(old);
+        } else {
+            self.rules_updated_at = Some(now());
+            if old.file_name().is_some_and(|n| n != "baseline") {
+                let _ = std::fs::remove_dir_all(old);
+            }
         }
         if let Some(u) = self.units.iter().find(|u| u.id == "default") {
             if result.is_err()
@@ -809,7 +1324,7 @@ impl<E: EngineAdapter> ZeluCore<E> {
         result
     }
     async fn update_rules(weak: &std::sync::Weak<Mutex<Self>>) -> Result<()> {
-        let (generation, root, proxy) = {
+        let (generation, root, proxy, proxy_first) = {
             let Some(core) = weak.upgrade() else {
                 return Ok(());
             };
@@ -827,14 +1342,38 @@ impl<E: EngineAdapter> ZeluCore<E> {
                 return Ok(());
             };
             let root = dir.parent().context("missing rule root")?.to_owned();
+            let proxy = this.healthy_proxy()?;
+            let proxy_first = this.refresh_proxy_first(proxy.as_deref());
             this.next_rules = now().saturating_add(d.rule_update_interval_secs);
-            (this.generation, root, this.healthy_proxy()?)
+            (this.generation, root, proxy, proxy_first)
         };
-        let candidate = crate::rules::download(&root, proxy.as_deref()).await?;
+        let candidate = match crate::rules::download(&root, proxy.as_deref(), proxy_first).await {
+            Ok(candidate) => candidate,
+            Err(e) => {
+                if let Some(core) = weak.upgrade() {
+                    let mut this = core.lock().await;
+                    this.next_rules =
+                        now().saturating_add([900, 3600, 14400][this.rule_retries.min(2)]);
+                    this.rule_retries = (this.rule_retries + 1).min(2);
+                }
+                return Err(e);
+            }
+        };
         if let Some(core) = weak.upgrade() {
             let mut this = core.lock().await;
             if this.generation == generation {
-                this.install_rules(candidate).await?;
+                match this.install_rules(candidate).await {
+                    Ok(()) => {
+                        this.rule_retries = 0;
+                        this.events.send_replace(this.status.clone());
+                    }
+                    Err(e) => {
+                        this.next_rules =
+                            now().saturating_add([900, 3600, 14400][this.rule_retries.min(2)]);
+                        this.rule_retries = (this.rule_retries + 1).min(2);
+                        return Err(e);
+                    }
+                }
             }
         }
         Ok(())
@@ -868,6 +1407,15 @@ impl<E: EngineAdapter> ZeluCore<E> {
         })
     }
 }
+fn file_mtime(path: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
 async fn close_chains(ctrl: &Controller, name: &str) {
     if let Ok(flows) = ctrl.connections().await {
         for f in flows {
@@ -894,15 +1442,227 @@ async fn network_issues() -> Option<DiagnosticLayer> {
     }
     None
 }
+#[cfg(unix)]
+fn is_generated_sock_name(name: &str) -> bool {
+    name.strip_suffix(".sock")
+        .is_some_and(|stem| stem.len() == 12 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
+#[cfg(unix)]
+fn is_stale_unix_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return false;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // SAFETY: bytes.len() < addr.sun_path.len(), leaving a trailing NUL byte.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast(), bytes.len());
+    }
+    // SAFETY: AF_UNIX/SOCK_STREAM socket creation has no preconditions.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return false;
+    }
+    // SAFETY: raw_fd is a freshly opened owned descriptor.
+    let _fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: raw_fd is valid; make connect non-blocking so a saturated listener never stalls startup.
+    unsafe {
+        let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return false;
+        }
+    }
+    let addr_len = (std::mem::size_of::<libc::sockaddr_un>() - addr.sun_path.len() + bytes.len() + 1)
+        as libc::socklen_t;
+    // SAFETY: addr is initialized with sun_family and NUL-terminated sun_path within addr_len.
+    let rc = unsafe { libc::connect(raw_fd, (&addr as *const libc::sockaddr_un).cast(), addr_len) };
+    if rc == 0 {
+        return false;
+    }
+    // Only ECONNREFUSED proves no listener owns this socket; EAGAIN/EINPROGRESS mean alive or busy.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED)
+}
+
+#[cfg(unix)]
+fn cleanup_stale_sockets(runtime: &std::path::Path) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(entries) = std::fs::read_dir(runtime) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_generated_sock_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(orig) = path.symlink_metadata() else {
+            continue;
+        };
+        if !orig.file_type().is_socket() {
+            continue;
+        }
+        if !is_stale_unix_socket(&path) {
+            continue;
+        }
+        // Recheck file type and inode right before unlink to avoid racing a replacement file/socket.
+        if let Ok(curr) = path.symlink_metadata()
+            && curr.file_type().is_socket()
+            && curr.dev() == orig.dev()
+            && curr.ino() == orig.ino()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn remove_socket(endpoint: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let path = std::path::Path::new(endpoint);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        if !is_generated_sock_name(name) {
+            return;
+        }
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = endpoint;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_stale_sockets_keeps_live_and_regular_files() -> Result<()> {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir()?;
+        let dead = tmp.path().join("0123456789ab.sock");
+        let live = tmp.path().join("abcdef012345.sock");
+        let other = tmp.path().join("custom.sock");
+        let file = tmp.path().join("fedcba987654.sock");
+        let link = tmp.path().join("112233445566.sock");
+        drop(UnixListener::bind(&dead)?);
+        let _live_listener = UnixListener::bind(&live)?;
+        drop(UnixListener::bind(&other)?);
+        std::fs::write(&file, b"keep")?;
+        std::os::unix::fs::symlink(&file, &link)?;
+
+        let store = Store::new(tmp.path())?;
+        let _core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        assert!(!dead.exists(), "dead generated socket should be removed");
+        assert!(live.exists(), "live socket should stay untouched");
+        assert!(other.exists(), "non-generated socket name should stay");
+        assert!(file.exists(), "regular file should stay");
+        assert!(link.symlink_metadata()?.file_type().is_symlink(), "symlink should stay");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_cleanup_respects_publish_rollback_stop_and_file_type() -> Result<()> {
+        use std::os::unix::net::UnixListener;
+        struct StopToggleEngine {
+            inner: MockEngine,
+            fail_stop: bool,
+        }
+        impl EngineAdapter for StopToggleEngine {
+            fn validate(&mut self, u: &ChannelUnit) -> Result<()> {
+                self.inner.validate(u)
+            }
+            fn start(&mut self, u: &ChannelUnit) -> Result<()> {
+                self.inner.start(u)
+            }
+            fn stop(&mut self, id: &str) -> Result<()> {
+                ensure!(!self.fail_stop, "stop blocked");
+                self.inner.stop(id)
+            }
+            fn reload(&mut self, old: &ChannelUnit, new: &ChannelUnit) -> Result<()> {
+                self.inner.reload(old, new)
+            }
+            fn is_alive(&mut self, id: &str) -> bool {
+                self.inner.is_alive(id)
+            }
+            async fn healthy(&mut self, u: &ChannelUnit) -> bool {
+                self.inner.healthy(u).await
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let engine = StopToggleEngine {
+            inner: MockEngine::default(),
+            fail_stop: false,
+        };
+        let mut core = VoboCore::new(store, engine, Topology::MultiProcess)?;
+        let mut cfg = CoreConfig::default();
+        cfg.default_channel.enabled = true;
+        cfg.default_channel.take_system_proxy = false;
+        cfg.default_channel.port = 17890;
+        core.apply(cfg.clone()).await?;
+        core.start().await?;
+
+        let sock = std::path::PathBuf::from(&core.units[0].endpoint);
+        drop(UnixListener::bind(&sock)?);
+        assert!(sock.exists());
+
+        // Failed apply (rollback) must keep the active endpoint socket intact.
+        core.engine_mut().inner.invalid.insert("default".into());
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.default_channel.port = 17891;
+        assert!(core.apply(bad_cfg).await.is_err());
+        assert!(sock.exists(), "rollback must preserve old endpoint socket");
+        core.engine_mut().inner.invalid.clear();
+
+        // Successful stop failure retains socket; successful stop removes it.
+        core.engine_mut().fail_stop = true;
+        assert!(core.stop().is_err());
+        assert!(sock.exists(), "failed stop must keep socket");
+        core.engine_mut().fail_stop = false;
+        core.stop()?;
+        assert!(!sock.exists(), "successful stop must remove generated socket");
+
+        // remove_socket must ignore a regular file even with a generated .sock filename.
+        let regular = tmp.path().join("001122334455.sock");
+        std::fs::write(&regular, b"not-a-socket")?;
+        remove_socket(regular.to_str().unwrap());
+        assert!(regular.exists(), "regular file must not be removed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_apply_only_persists_without_starting_engine() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        let mut config = CoreConfig::default();
+        config.default_channel.enabled = true;
+        core.apply(config).await?;
+        assert!(!core.started);
+        assert!(core.units.is_empty());
+        assert!(core.engine.active.is_empty());
+        Ok(())
+    }
     #[tokio::test]
     async fn scheduled_subscription_refresh() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tmp = tempfile::tempdir()?;
         let store = Store::new(tmp.path())?;
-        let mut core = ZeluCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mut c = CoreConfig::default();
         for id in ["disabled", "a", "b"] {
@@ -914,6 +1674,7 @@ mod tests {
             });
         }
         core.apply(c).await?;
+        core.start().await?;
         let core = Mutex::new(core);
         let node = "socks5://example.com:443#HK";
         let cycle = async |id: &str, body: &str, stale: bool| -> Result<()> {
@@ -932,7 +1693,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (result, served) = tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::join!(ZeluCore::cycle(&core, false), serve)
+                tokio::join!(VoboCore::cycle(&core, false), serve)
             })
             .await?;
             served?;
@@ -990,7 +1751,7 @@ mod tests {
     async fn rule_generation_is_atomic_and_isolated() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = Store::new(tmp.path())?;
-        let mut core = ZeluCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
         // The mock engine checks publication semantics; live.rs uses real MRS.
         let files = || -> Result<tempfile::TempDir> {
             let dir = tempfile::tempdir_in(tmp.path())?;
@@ -1018,6 +1779,7 @@ mod tests {
             ..Default::default()
         });
         core.apply(config).await?;
+        core.start().await?;
         let before = core.engine.active.clone();
         core.engine.events.clear();
         core.engine.invalid.insert("default".into());
@@ -1033,11 +1795,438 @@ mod tests {
         );
         assert!(old.path().is_dir());
         core.install_rules(files()?).await?;
+        assert!(core.rules_updated_at.is_some());
         let current = store
             .load::<Option<uuid::Uuid>>(crate::rules::CURRENT)?
             .unwrap();
         assert!(core.engine.active["default"].contains(&current.to_string()));
         assert!(core.engine.events.iter().all(|e| e.ends_with(":default")));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn unrelated_apply_preserves_running_residential_unit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let nodes = vec![
+            ProxyNode {
+                id: "n1".into(),
+                subscription_id: "s".into(),
+                protocol: "socks5".into(),
+                name: "HK 1".into(),
+                region: "HK".into(),
+                ..Default::default()
+            },
+            ProxyNode {
+                id: "n2".into(),
+                subscription_id: "s".into(),
+                protocol: "socks5".into(),
+                name: "JP 1".into(),
+                region: "JP".into(),
+                ..Default::default()
+            },
+        ];
+        store.save(
+            CACHE,
+            &subscription::Cache::from([(
+                "s".into(),
+                subscription::CacheEntry {
+                    nodes,
+                    ..Default::default()
+                },
+            )]),
+        )?;
+        let mut c = CoreConfig::default();
+        c.default_channel.enabled = true;
+        c.subscriptions.push(SubscriptionSource {
+            id: "s".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        c.exits.push(ResidentialExit {
+            id: "exit".into(),
+            server: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        });
+        c.residential_channels.push(ResidentialChannelConfig {
+            id: "home".into(),
+            exit_id: "exit".into(),
+            enabled: true,
+            top_k_candidates: 1,
+            ..Default::default()
+        });
+        core.apply(c.clone()).await?;
+        core.start().await?;
+        core.active.samples.insert("n1".into(), 50);
+        core.active.samples.insert("n2".into(), 200);
+        core.publish(core.active.clone()).await?;
+        if let Some(ch) = core.status.residential_channels.iter_mut().find(|r| r.id == "home") {
+            ch.locked = false;
+        }
+        core.active.samples.insert("n1".into(), 200);
+        core.active.samples.insert("n2".into(), 50);
+        let before_home = core.engine.active["home"].clone();
+        core.engine.events.clear();
+        c.rules.push(CustomRule {
+            id: "r1".into(),
+            enabled: true,
+            match_type: MatchType::DomainSuffix,
+            pattern: "example.com".into(),
+            target: RuleTarget::Direct,
+            ..Default::default()
+        });
+        core.apply(c).await?;
+        assert_eq!(core.engine.active["home"], before_home);
+        assert!(core.engine.events.iter().all(|e| e.ends_with(":default")));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn refresh_route_and_status_metrics() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        assert_eq!(core.config().policy.sample_interval_secs, 60);
+        assert_eq!(core.config().policy.refresh_route, RefreshRoute::ProxyFirst);
+        assert!(core.refresh_proxy_first(Some("http://127.0.0.1:18080")));
+        assert!(!core.refresh_proxy_first(None));
+        let mut c = CoreConfig::default();
+        c.default_channel.enabled = true;
+        c.policy.refresh_route = RefreshRoute::DirectFirst;
+        c.policy.sample_interval_secs = 10;
+        c.subscriptions.push(SubscriptionSource {
+            id: "a".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        core.apply(c).await?;
+        core.start().await?;
+        assert!(!core.refresh_proxy_first(Some("http://127.0.0.1:18080")));
+        #[cfg(unix)]
+        let sock_task = {
+            let sock = core.units[0].endpoint.clone();
+            let ul = tokio::net::UnixListener::bind(&sock)?;
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut s, _)) = ul.accept().await {
+                    let mut buf = [0; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+            })
+        };
+        #[cfg(unix)]
+        {
+            core.choose(now(), vec![], Samples::new()).await?;
+            sock_task.await?;
+            assert_eq!(core.status().healthy_by_subscription.get("a"), Some(&0));
+            assert!(core.status().default_channel.locked);
+            assert_eq!(
+                core.status().default_channel.locked_reason,
+                Some(DiagnosticLayer::Subscription)
+            );
+        }
+        // Verify direct_first hits the target directly even when a proxy is configured.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let serve = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await?;
+            let mut buf = [0; 512];
+            let _ = s.read(&mut buf).await?;
+            let body = "socks5://example.com:443#JP";
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let src = SubscriptionSource {
+            id: "a".into(),
+            url: format!("http://{addr}/sub"),
+            ..Default::default()
+        };
+        let entry = subscription::download(&src, Some("http://127.0.0.1:1"), false).await?;
+        assert_eq!(entry.nodes.len(), 1);
+        serve.await??;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traffic_is_on_demand_only() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        match core.execute(CoreCommand::Traffic).await? {
+            CoreReply::Traffic(items) => assert!(items.is_empty()),
+            _ => anyhow::bail!("expected traffic reply"),
+        }
+        let mut c = CoreConfig::default();
+        c.default_channel.enabled = true;
+        c.default_channel.mode = Mode::Direct;
+        core.apply(c).await?;
+        core.start().await?;
+        core.next_sample = now().saturating_add(600);
+        let sock = core.units[0].endpoint.clone();
+        let ul = tokio::net::UnixListener::bind(&sock)?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ul.accept().await {
+                let mut buf = [0; 512];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /traffic ") {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"up":120,"down":340}"#;
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    break;
+                }
+            }
+        });
+        core.tick(false).await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(core.diagnostics.history().is_empty());
+        match core.execute(CoreCommand::Traffic).await? {
+            CoreReply::Traffic(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!((items[0].up, items[0].down), (120, 340));
+            }
+            _ => anyhow::bail!("expected traffic reply"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn nodes_pin_display_status_and_region_clear() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        assert!(core.execute(CoreCommand::UpdateRules).await.is_err());
+        let mut c = CoreConfig::default();
+        c.subscriptions.push(SubscriptionSource {
+            id: "s1".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        c.default_channel.empty_region_policy = EmptyRegionPolicy::StrictLock;
+        let mk = |id: &str, name: &str, region: &str, region_name: &str, protocol: &str| ProxyNode {
+            id: id.into(),
+            subscription_id: "s1".into(),
+            name: name.into(),
+            region: region.into(),
+            region_name: region_name.into(),
+            protocol: protocol.into(),
+            params: serde_json::from_value(serde_json::json!({"server":"example.com","port":443}))
+                .unwrap(),
+            ..Default::default()
+        };
+        core.active.config = c.clone();
+        core.active.nodes = vec![
+            mk("hk1", "HK-1", "HK", "香港", "trojan"),
+            mk("jp1", "JP-1", "JP", "日本", "vless"),
+            mk("sg1", "SG-1", "SG", "新加坡", "ss"),
+            mk("us1", "US-1", "US", "美国", "socks5"),
+        ];
+        core.active.samples = Samples::from([("hk1".into(), 750), ("jp1".into(), 90)]);
+        let t = now();
+        core.selector.record("us1", false, t, &c.policy);
+        core.selector.set_current("hk1".into(), t);
+        core.status.default_channel.current_node = Some("hk1".into());
+        core.status.default_channel.latency_ms = Some(750);
+        core.rules_updated_at = Some(123456);
+        match core.execute(CoreCommand::Nodes).await? {
+            CoreReply::Nodes(nodes) => {
+                let ids: Vec<_> = nodes.iter().map(|n| n.id.as_str()).collect();
+                assert_eq!(ids, vec!["hk1", "jp1", "sg1", "us1"]);
+                assert!(nodes[0].selected);
+                assert_eq!(nodes[1].tier, Some(0));
+                assert_eq!(nodes[2].latency_ms, None);
+                assert!(nodes[3].cooldown_remaining_secs > 0);
+            }
+            _ => anyhow::bail!("expected nodes reply"),
+        }
+        assert!(
+            core.execute(CoreCommand::PinNode(Some("missing".into())))
+                .await
+                .is_err()
+        );
+        core.execute(CoreCommand::PinNode(Some("jp1".into())))
+            .await?;
+        let saved: Selector = store.load(SELECTED)?;
+        assert_eq!(saved.pinned.as_deref(), Some("jp1"));
+        let view = core.display_status();
+        assert_eq!(view["default_channel"]["current_node"], "HK-1");
+        assert_eq!(view["default_channel"]["region_name"], "香港");
+        assert_eq!(view["default_channel"]["protocol"], "trojan");
+        assert_eq!(view["default_channel"]["tier"], 1);
+        assert!(view["default_channel"]["dwell_remaining_secs"].as_u64().unwrap() > 0);
+        assert_eq!(view["default_channel"]["degrade_streak"], 0);
+        assert_eq!(view["default_channel"]["pinned_node_id"], "jp1");
+        assert_eq!(view["default_channel"]["cooldown_count"], 1);
+        assert_eq!(view["rules_updated_at"], 123456);
+        assert_eq!(view["rules_sets"].as_array().unwrap().len(), 5);
+        // Changing regions so pinned node leaves the pool clears the pin.
+        let mut cache = Cache::new();
+        cache.insert(
+            "s1".into(),
+            subscription::CacheEntry {
+                nodes: core.active.nodes.clone(),
+                userinfo: None,
+                refreshed: t,
+                url_hash: None,
+            },
+        );
+        store.save(CACHE, &cache)?;
+        c.default_channel.selected_regions = vec!["HK".into()];
+        core.apply(c).await?;
+        assert_eq!(core.selector.pinned, None);
+        let saved: Selector = store.load(SELECTED)?;
+        assert_eq!(saved.pinned, None);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn region_switch_reselects_without_restarting_default_engine() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let mk = |id: &str, name: &str, region: &str| ProxyNode {
+            id: id.into(),
+            subscription_id: "s1".into(),
+            name: name.into(),
+            region: region.into(),
+            region_name: region.into(),
+            protocol: "vless".into(),
+            params: serde_json::from_value(serde_json::json!({"server":"example.com","port":443}))
+                .unwrap(),
+            ..Default::default()
+        };
+        let nodes = vec![
+            mk("hk1", "HK-1", "HK"),
+            mk("jp1", "JP-1", "JP"),
+            mk("us1", "US-1", "US"),
+        ];
+        store.save(
+            CACHE,
+            &Cache::from([(
+                "s1".into(),
+                subscription::CacheEntry {
+                    nodes: nodes.clone(),
+                    userinfo: None,
+                    refreshed: now(),
+                    url_hash: None,
+                },
+            )]),
+        )?;
+        let mut c = CoreConfig::default();
+        c.default_channel.enabled = true;
+        c.subscriptions.push(SubscriptionSource {
+            id: "s1".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        core.apply(c.clone()).await?;
+        core.start().await?;
+        let sock = core.units[0].endpoint.clone();
+        let ul = tokio::net::UnixListener::bind(&sock)?;
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_bg = recorded.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ul.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if req.starts_with("PUT /proxies/default ")
+                    && let Some((_, body)) = req.split_once("\r\n\r\n")
+                {
+                    recorded_bg.lock().unwrap().push(body.to_string());
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                } else {
+                    let body = r#"{"connections":[]}"#;
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            }
+        });
+        let cached = Samples::from([("hk1".into(), 700), ("jp1".into(), 450)]);
+        core.active.samples = cached.clone();
+        core.choose(now(), vec![], cached).await?;
+        assert_eq!(core.status.default_channel.current_node.as_deref(), Some("jp1"));
+        core.engine.events.clear();
+        recorded.lock().unwrap().clear();
+        core.next_sample = u64::MAX;
+
+        // Switching to a region with a cached sample updates immediately without restarting mihomo.
+        c.default_channel.selected_regions = vec!["HK".into()];
+        core.apply(c.clone()).await?;
+        assert!(core.engine.events.is_empty());
+        assert_eq!(core.status.default_channel.current_node.as_deref(), Some("hk1"));
+        assert!(!core.status.default_channel.locked);
+        assert_eq!(core.status.default_channel.latency_ms, Some(700));
+        assert_eq!(core.next_sample, u64::MAX);
+
+        // Switching to a region whose candidate has not been sampled yet queues a probe.
+        c.default_channel.selected_regions = vec!["US".into()];
+        c.default_channel.empty_region_policy = EmptyRegionPolicy::StrictLock;
+        core.apply(c.clone()).await?;
+        assert!(core.engine.events.is_empty());
+        assert!(core.status.default_channel.locked);
+        assert_eq!(core.status.default_channel.locked_reason, None);
+        assert_eq!(core.next_sample, 0);
+
+        // StrictLock on an empty region immediately selects REJECT without restarting mihomo.
+        c.default_channel.selected_regions = vec!["SG".into()];
+        core.apply(c.clone()).await?;
+        assert!(core.engine.events.is_empty());
+        assert!(core.status.default_channel.locked);
+        assert_eq!(
+            core.status.default_channel.locked_reason,
+            Some(DiagnosticLayer::Transit)
+        );
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                r#"{"name":"hk1"}"#,
+                r#"{"name":"REJECT"}"#,
+                r#"{"name":"REJECT"}"#
+            ]
+        );
+
+        // Returning to Any unlocks immediately from cached samples without restarting.
+        c.default_channel.selected_regions = vec![];
+        core.apply(c).await?;
+        assert!(core.engine.events.is_empty());
+        assert!(!core.status.default_channel.locked);
+        assert_eq!(core.status.default_channel.current_node.as_deref(), Some("jp1"));
+        server.abort();
         Ok(())
     }
 }

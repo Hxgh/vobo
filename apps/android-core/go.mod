@@ -1,4 +1,4 @@
-module zelu/android-core
+module vobo/android-core
 
 go 1.26.1
 

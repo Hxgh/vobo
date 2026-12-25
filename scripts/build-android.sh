@@ -28,6 +28,7 @@ icon_tmp="$(mktemp -d)"
 trap 'rm -rf "$icon_tmp"' EXIT
 pnpm exec tauri icon native/mark.svg --output "$icon_tmp"
 cp -R "$icon_tmp/android/." "$app/res/"
+cp -R native/android-icon/. "$app/res/"
 # Reuse the desktop baseline only after checking the same pinned manifest.
 rules="$root/scripts/fetch-rules.sh"
 verify_rules() (
@@ -58,11 +59,11 @@ check_elf "$icon_tmp/libmihomo.so"
 cp "$icon_tmp/libmihomo.so" "$out/"
 pnpm exec tauri android build --apk --ci "${build_args[@]}"
 apk_root="src-tauri/gen/android/app/build/outputs/apk"
-if ! $is_debug && [[ -n "${ZELU_ANDROID_KEYSTORE:-}" ]]; then
-  : "${ZELU_ANDROID_KEYSTORE_PASS:?需要 ZELU_ANDROID_KEYSTORE_PASS}"
-  : "${ZELU_ANDROID_KEY_ALIAS:?需要 ZELU_ANDROID_KEY_ALIAS}"
-  export ZELU_ANDROID_KEY_PASS="${ZELU_ANDROID_KEY_PASS:-$ZELU_ANDROID_KEYSTORE_PASS}"
-  [[ -f "$ZELU_ANDROID_KEYSTORE" ]] || { echo "找不到 Android keystore: $ZELU_ANDROID_KEYSTORE" >&2; exit 1; }
+if ! $is_debug && [[ -n "${VOBO_ANDROID_KEYSTORE:-}" ]]; then
+  : "${VOBO_ANDROID_KEYSTORE_PASS:?需要 VOBO_ANDROID_KEYSTORE_PASS}"
+  : "${VOBO_ANDROID_KEY_ALIAS:?需要 VOBO_ANDROID_KEY_ALIAS}"
+  export VOBO_ANDROID_KEY_PASS="${VOBO_ANDROID_KEY_PASS:-$VOBO_ANDROID_KEYSTORE_PASS}"
+  [[ -f "$VOBO_ANDROID_KEYSTORE" ]] || { echo "找不到 Android keystore: $VOBO_ANDROID_KEYSTORE" >&2; exit 1; }
   bt_dir="$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
   [[ -n "$bt_dir" && -x "$bt_dir/zipalign" && -x "$bt_dir/apksigner" ]] || {
     echo "Android Build Tools 中缺少 zipalign 或 apksigner" >&2
@@ -74,10 +75,10 @@ if ! $is_debug && [[ -n "${ZELU_ANDROID_KEYSTORE:-}" ]]; then
     aligned_apk="${unsigned_apk%-unsigned.apk}-aligned.apk"
     "$bt_dir/zipalign" -f -P 16 4 "$unsigned_apk" "$aligned_apk"
     "$bt_dir/apksigner" sign \
-      --ks "$ZELU_ANDROID_KEYSTORE" \
-      --ks-pass env:ZELU_ANDROID_KEYSTORE_PASS \
-      --ks-key-alias "$ZELU_ANDROID_KEY_ALIAS" \
-      --key-pass env:ZELU_ANDROID_KEY_PASS \
+      --ks "$VOBO_ANDROID_KEYSTORE" \
+      --ks-pass env:VOBO_ANDROID_KEYSTORE_PASS \
+      --ks-key-alias "$VOBO_ANDROID_KEY_ALIAS" \
+      --key-pass env:VOBO_ANDROID_KEY_PASS \
       --out "$signed_apk" \
       "$aligned_apk"
     rm -f "$aligned_apk"
@@ -95,14 +96,14 @@ fi
 flavor=release
 if $is_debug; then
   flavor=debug
-elif [[ -z "${ZELU_ANDROID_KEYSTORE:-}" ]]; then
+elif [[ -z "${VOBO_ANDROID_KEYSTORE:-}" ]]; then
   flavor=release-unsigned
 fi
 apk="$(find "$apk_root" -name "*-$flavor.apk" | sort | head -1)"
 [[ -n "$apk" ]] || { echo "Missing $flavor APK" >&2; exit 1; }
 bt_dir="$(ls -1d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
 "$bt_dir/zipalign" -c -P 16 4 "$apk"
-for lib in libmihomo.so libzelu_desk.so; do
+for lib in libmihomo.so libvobo_desk.so; do
   unzip -qo "$apk" "lib/arm64-v8a/$lib" -d "$icon_tmp"
   check_elf "$icon_tmp/lib/arm64-v8a/$lib"
 done

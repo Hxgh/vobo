@@ -268,6 +268,13 @@ impl Default for CustomRule {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshRoute {
+    #[default]
+    ProxyFirst,
+    DirectFirst,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SelectionPolicy {
@@ -275,19 +282,28 @@ pub struct SelectionPolicy {
     pub degrade_confirm_count: u32,
     pub min_dwell_secs: u64,
     pub circuit_breaker_base_secs: u64,
+    #[serde(default = "default_sample_interval")]
+    pub sample_interval_secs: u64,
+    #[serde(default)]
+    pub refresh_route: RefreshRoute,
     pub exclude_info_nodes: bool,
     pub max_multiplier: f64,
     pub excluded_transit_transports: Vec<String>,
     pub allowed_protocols: Vec<String>,
     pub excluded_protocols: Vec<String>,
 }
+fn default_sample_interval() -> u64 {
+    60
+}
 impl Default for SelectionPolicy {
     fn default() -> Self {
         Self {
-            latency_thresholds_ms: vec![120, 250, 500],
-            degrade_confirm_count: 3,
+            latency_thresholds_ms: vec![600, 900, 1500],
+            degrade_confirm_count: 2,
             min_dwell_secs: 300,
             circuit_breaker_base_secs: 120,
+            sample_interval_secs: default_sample_interval(),
+            refresh_route: RefreshRoute::default(),
             exclude_info_nodes: true,
             max_multiplier: 1.5,
             excluded_transit_transports: vec!["ws".into()],
@@ -320,6 +336,25 @@ pub struct RegionCount {
     pub code: String,
     pub name: String,
     pub count: usize,
+    /// Lowest measured latency among ready nodes in this region.
+    pub best_latency_ms: Option<u32>,
+}
+/// Credential-free view of one default-channel candidate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NodeInfo {
+    pub id: String,
+    pub subscription_id: String,
+    pub name: String,
+    pub region: String,
+    pub region_name: String,
+    pub protocol: String,
+    pub multiplier: f64,
+    pub latency_ms: Option<u32>,
+    pub tier: Option<usize>,
+    pub cooldown_remaining_secs: u64,
+    pub selected: bool,
+    pub pinned: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -333,6 +368,7 @@ pub struct ChannelStatus {
     pub id: String,
     pub running: bool,
     pub locked: bool,
+    pub locked_reason: Option<DiagnosticLayer>,
     pub current_node: Option<String>,
     pub exit_ip: Option<IpAddr>,
     pub latency_ms: Option<u32>,
@@ -343,6 +379,7 @@ impl Default for ChannelStatus {
             id: Default::default(),
             running: Default::default(),
             locked: true,
+            locked_reason: Default::default(),
             current_node: Default::default(),
             exit_ip: Default::default(),
             latency_ms: Default::default(),
@@ -356,6 +393,7 @@ pub struct CoreStatus {
     pub default_channel: ChannelStatus,
     pub residential_channels: Vec<ChannelStatus>,
     pub available_regions: Vec<RegionCount>,
+    pub healthy_by_subscription: BTreeMap<String, usize>,
     pub diagnostic: Option<DiagnosticIssue>,
     pub version: String,
 }
@@ -405,6 +443,9 @@ pub enum CoreCommand {
     Traffic,
     Logs,
     ClearLogs,
+    Nodes,
+    PinNode(Option<String>),
+    UpdateRules,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -414,5 +455,6 @@ pub enum CoreReply {
     Flows(Vec<FlowEntry>),
     Traffic(Vec<TrafficSnapshot>),
     Logs(Vec<LogEntry>),
+    Nodes(Vec<NodeInfo>),
     Error(String),
 }

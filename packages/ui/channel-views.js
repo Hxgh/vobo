@@ -1,38 +1,136 @@
 import { el, button } from "./dom.js";
-import { createIconButton } from "./icons.js";
+import { copyText } from "./forms.js";
+import { createIconButton, icon } from "./icons.js";
 import { createSwitchControl, createSelectControl } from "./settings.js";
 import { openPopoverMenu } from "./popover.js";
+import { latencyGradeKey, formatDwell } from "./node-views.js";
 
 // Controlled views: callbacks request changes; only host snapshots confirm them.
-function status(t, channel) {
-  const state = channel.locked ? "fail_closed" : channel.state ?? (channel.running ? "active" : "idle");
-  const dot = el("span", "state-dot " + (channel.locked ? "bad" : state));
-  dot.title = t(state);
+const LOCK_REASON_KEYS = {
+  transit: "reason_transit",
+  residential: "reason_residential",
+  ip_drift: "reason_ip_drift",
+  engine: "reason_engine",
+  subscription: "reason_subscription",
+};
+
+export function channelLockMeta(t, channel, kind = "residential") {
+  if (!channel?.locked) return null;
+  if (!channel.locked_reason) {
+    const isDefault = kind === "default";
+    return {
+      kind: "verifying",
+      tone: "is-warn",
+      dot: "connecting",
+      label: t(isDefault ? "testing_nodes" : "verifying"),
+      reason: "",
+      hint: isDefault ? "" : t("verifying_hint"),
+    };
+  }
+  const intercepted = channel.locked_reason === "ip_drift";
+  const reasonKey = LOCK_REASON_KEYS[channel.locked_reason];
+  return {
+    kind: intercepted ? "intercepted" : "blocked",
+    tone: "is-bad",
+    dot: "bad",
+    label: t(intercepted ? "flow_intercepted" : "flow_blocked"),
+    reason: reasonKey ? t(reasonKey) : "",
+    hint: "",
+  };
+}
+
+function status(t, channel, kind = "residential") {
+  const lock = channelLockMeta(t, channel, kind);
+  const state = lock ? null : channel.state ?? (channel.running ? "active" : "idle");
+  const dot = el("span", "state-dot " + (lock ? lock.dot : state));
+  dot.title = lock ? (lock.reason ? `${lock.label} · ${lock.reason}` : lock.hint || lock.label) : t(state);
   dot.setAttribute("role", "img");
   dot.setAttribute("aria-label", dot.title);
   return dot;
 }
 
-function portButton(t, port, onCopy) {
-  const node = button("port mono", ":" + port, async () => {
-    try {
-      if (onCopy) await onCopy(String(port));
-      else await navigator.clipboard.writeText(String(port));
-      node.title = t("copied");
-    } catch {
-      node.title = t("copy_failed");
-    }
-    node.setAttribute("aria-label", node.title);
+function isWindowsHost() {
+  const nav = globalThis.navigator;
+  const plat = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
+  return /win/i.test(plat);
+}
+
+function authPrefix(channel) {
+  const a = channel?.auth;
+  if (!a?.username) return "";
+  return encodeURIComponent(a.username) + ":" + encodeURIComponent(a.password || "") + "@";
+}
+
+export function buildProxyUrl(scheme, channel) {
+  return `${scheme}://${authPrefix(channel)}127.0.0.1:${channel.port}`;
+}
+
+export function buildEnvCommand(channel, win = isWindowsHost()) {
+  const http = buildProxyUrl("http", channel);
+  const socks = buildProxyUrl("socks5", channel);
+  if (win) {
+    return `$env:HTTPS_PROXY="${http}"; $env:HTTP_PROXY="${http}"; $env:ALL_PROXY="${socks}"`;
+  }
+  return `export https_proxy=${http} http_proxy=${http} all_proxy=${socks}`;
+}
+
+function openPortMenu(anchor, t, channel, includeEnv, onNotify, onCopy) {
+  const copyAndNotify = async (text) => {
+    const ok = onCopy
+      ? await onCopy(text).then(() => true, () => false)
+      : await copyText(text);
+    onNotify?.(t(ok ? "copied" : "copy_manual"), ok ? "info" : "bad");
+  };
+  const entries = [
+    {
+      icon: "copy",
+      label: `${t("copy")} HTTP ${t("proxy_short")}`,
+      onSelect: () => void copyAndNotify(buildProxyUrl("http", channel)),
+    },
+    {
+      icon: "copy",
+      label: `${t("copy")} SOCKS5 ${t("proxy_short")}`,
+      onSelect: () => void copyAndNotify(buildProxyUrl("socks5", channel)),
+    },
+  ];
+  if (includeEnv) {
+    entries.push({
+      icon: "terminal",
+      label: t("copy_env"),
+      onSelect: () => void copyAndNotify(buildEnvCommand(channel)),
+    });
+  }
+  entries.push(
+    { sep: true },
+    {
+      icon: "copy",
+      label: t("copy_port_only"),
+      onSelect: () => void copyAndNotify(String(channel.port)),
+    },
+  );
+  openPopoverMenu(anchor, entries);
+}
+
+function portButton(t, channel, { includeEnv = false, onCopy, onNotify } = {}) {
+  const caret = icon("chevron");
+  caret.classList.add("port-caret");
+  const node = button("port mono port-dropdown", "", () => {
+    openPortMenu(node, t, channel, includeEnv, onNotify, onCopy);
   });
+  node.append(el("span", "", ":" + channel.port), caret);
   node.title = t("copy_port");
-  node.setAttribute("aria-label", node.title + " " + port);
+  node.setAttribute("aria-label", t("copy_port") + " " + channel.port);
+  node.setAttribute("aria-haspopup", "menu");
+  node.setAttribute("aria-expanded", "false");
   return node;
 }
 
 function toggle(channel, label, onToggle) {
   return createSwitchControl({
-    label, checked: channel.enabled, disabled: !onToggle || channel.pending,
-    onToggle: next => onToggle(channel.id, next),
+    label,
+    checked: Boolean(channel.enabled),
+    disabled: !onToggle || Boolean(channel.pending),
+    onToggle: (next) => onToggle(channel.id, next),
   });
 }
 
@@ -43,62 +141,378 @@ function choice(cls, label, pressed, action) {
 }
 
 // Core RegionCount[]; an empty selection means all regions.
-export function createRegionChips({ t, regions = [], selected = [], onRegions }) {
-  const chips = el("div", "region-chips");
-  chips.setAttribute("role", "group");
-  chips.setAttribute("aria-label", t("regions"));
-  chips.append(choice("region-chip", t("unlimited"), !selected.length, onRegions && (() => onRegions([]))));
+export function createRegionChips({ t, regions = [], selected = [], onRegions, grid = false }) {
+  const container = el("div", grid ? "region-grid" : "region-chips");
+  container.setAttribute("role", "group");
+  container.setAttribute("aria-label", t("regions"));
+  const totalCount = regions.reduce((sum, r) => sum + (r.count || 0), 0);
+
+  if (grid) {
+    const anyBtn = button("region-cell", "", onRegions && (() => onRegions([])));
+    anyBtn.setAttribute("aria-pressed", String(!selected.length));
+    anyBtn.title = totalCount > 0 ? `${t("unlimited")} · ${totalCount} ${t("nodes_unit")}` : t("unlimited");
+    anyBtn.append(
+      el("span", "region-name truncate", t("unlimited")),
+      el("span", "region-metric mono", totalCount > 0 ? String(totalCount) : "—"),
+    );
+    container.append(anyBtn);
+
+    for (const { code: id, name: label, count, best_latency_ms } of regions) {
+      const active = selected.includes(id);
+      const cell = button(
+        "region-cell",
+        "",
+        onRegions && (() => onRegions(active ? selected.filter((v) => v !== id) : [...selected, id])),
+      );
+      cell.setAttribute("aria-pressed", String(active));
+      const metric = best_latency_ms != null ? best_latency_ms + "ms" : String(count ?? 0);
+      const parts = [label, `${count ?? 0} ${t("nodes_unit")}`];
+      if (best_latency_ms != null) parts.push(`${best_latency_ms} ${t("ms")}`);
+      cell.title = parts.join(" · ");
+      cell.append(
+        el("span", "region-name truncate", label),
+        el("span", "region-metric mono", metric),
+      );
+      container.append(cell);
+    }
+    return container;
+  }
+
+  container.append(choice("region-chip", t("unlimited"), !selected.length, onRegions && (() => onRegions([]))));
   for (const { code: id, name: label, count } of regions) {
     const active = selected.includes(id);
-    chips.append(choice("region-chip", label + " " + count, active, onRegions && (() =>
-      onRegions(active ? selected.filter(v => v !== id) : [...selected, id]))));
+    container.append(
+      choice(
+        "region-chip",
+        label + " " + count,
+        active,
+        onRegions && (() => onRegions(active ? selected.filter((v) => v !== id) : [...selected, id])),
+      ),
+    );
   }
-  return chips;
+  return container;
+}
+
+function formatCompactBytes(value) {
+  if (!Number.isFinite(value) || value < 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  let v = value;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return v.toFixed(i ? 1 : 0) + " " + units[i];
+}
+
+function renderSubscriptionStrip(t, sub) {
+  const {
+    sources = [],
+    primary,
+    onPrimary,
+    onRefresh,
+    onAddSubscription,
+    onManageSubscriptions,
+    onEditPolicy,
+  } = sub;
+  const source = sources.find((s) => s.id === primary) ?? sources[0];
+
+  const canSwitch = sources.length > 1 && Boolean(onPrimary);
+  let switcherNode;
+  if (canSwitch) {
+    const caret = icon("chevron");
+    caret.classList.add("dropdown-caret");
+    switcherNode = button("sub-switcher", "", () => {
+      openPopoverMenu(
+        switcherNode,
+        sources.map((s) => ({
+          icon: s.id === primary ? "check" : "globe",
+          label: s.name,
+          active: s.id === primary,
+          onSelect: () => onPrimary(s.id),
+        })),
+      );
+    });
+    switcherNode.setAttribute("aria-haspopup", "menu");
+    switcherNode.setAttribute("aria-expanded", "false");
+    switcherNode.append(el("span", "truncate", source ? source.name : t("primary")), caret);
+    switcherNode.title = source ? source.name : t("primary");
+  } else {
+    switcherNode = el("strong", "sub-switcher-static truncate", source ? source.name : t("primary"));
+    switcherNode.title = source ? source.name : t("primary");
+  }
+
+  const main = el(
+    "div",
+    "default-sub-main",
+    el("span", "default-sub-label muted", t("subscriptions")),
+    switcherNode,
+  );
+
+  const actions = el("div", "default-sub-actions");
+  if (source) {
+    const healthText = `${source.healthy ?? "—"} / ${source.node_count ?? 0}`;
+    const healthPill = el("span", "kit-like-badge mono sub-health", healthText);
+    healthPill.title = t("healthy");
+    actions.append(healthPill);
+  }
+  if (onAddSubscription) {
+    actions.append(
+      createIconButton({
+        icon: "plus",
+        title: t("add_subscription"),
+        size: "sm",
+        variant: "ghost",
+        onClick: onAddSubscription,
+      }),
+    );
+  }
+  if (onRefresh) {
+    const refreshBtn = createIconButton({
+      icon: "refresh",
+      title: t("refresh"),
+      size: "sm",
+      variant: "ghost",
+      spinning: Boolean(source?.refreshing),
+      onClick: source ? () => onRefresh(source.id) : undefined,
+    });
+    refreshBtn.disabled = !source || Boolean(source?.refreshing);
+    actions.append(refreshBtn);
+  }
+  if (onManageSubscriptions) {
+    actions.append(button("text-action", t("manage"), onManageSubscriptions));
+  }
+  if (onEditPolicy) {
+    actions.append(button("text-action", t("policy"), onEditPolicy));
+  }
+
+  const bar = el("div", "default-sub-bar", el("div", "default-sub-row", main, actions));
+  const quota = source?.userinfo;
+  if (quota?.total > 0) {
+    const used = (quota.upload || 0) + (quota.download || 0);
+    const percent = Math.max(0, Math.min(100, (100 * used) / quota.total));
+    const fill = el("span");
+    fill.style.width = percent + "%";
+    const meter = el("div", "quota", fill);
+    meter.setAttribute("role", "progressbar");
+    meter.setAttribute("aria-label", t("quota"));
+    meter.setAttribute("aria-valuenow", String(Math.round(percent)));
+    bar.append(
+      el(
+        "div",
+        "quota-row",
+        meter,
+        el(
+          "div",
+          "quota-meta muted",
+          el("span", "mono", `${formatCompactBytes(used)} / ${formatCompactBytes(quota.total)}`),
+          el("span", "mono", `${Math.round(percent)}%`),
+        ),
+      ),
+    );
+  }
+  return bar;
 }
 
 export function createDefaultChannelCard(opts) {
-  const { t, channel, onMode, onToggle, onCopy } = opts;
+  const {
+    t,
+    channel,
+    coreStopped = false,
+    regions = [],
+    subscription = null,
+    onMode,
+    onToggle,
+    onRegions,
+    onUnpin,
+    onCopy,
+    onNotify,
+    systemProxy = false,
+    onSystemProxy,
+  } = opts;
+  const effectiveChannel = coreStopped ? { ...channel, running: false, locked: false, state: "idle" } : channel;
   const title = t("default_channel");
-  const head = el("div", "channel-row", status(t, channel), el("strong", "grow truncate", title),
-    portButton(t, channel.port, onCopy), toggle(channel, title, onToggle));
-  const modes = el("div", "segmented");
+  const modes = el("div", "segmented default-mode-seg");
   modes.setAttribute("role", "group");
   modes.setAttribute("aria-label", t("mode"));
   for (const mode of ["smart", "global", "direct"]) {
     modes.append(choice("", t(mode), mode === channel.mode, onMode && (() => onMode(mode))));
   }
-  const exit = [channel.region_name, channel.current_node, channel.exit_ip, channel.latency_ms == null ? null : channel.latency_ms + ' ' + t('ms'), channel.tier == null ? null : 'T' + (channel.tier + 1)].filter(Boolean).join(" · ");
-  const summary = el("div", "truncate muted", !channel.enabled ? t("idle") : channel.mode === "direct" ? t("direct") : channel.locked ? t("fail_closed") : exit || t("connecting"));
-  summary.title = summary.textContent;
-  return el("section", "card", head, summary, modes, createRegionChips({ selected: channel.selected_regions, ...opts }));
+  const head = el(
+    "div",
+    "default-card-head",
+    el("div", "default-head-title", status(t, effectiveChannel, "default"), el("strong", "truncate channel-title", title)),
+    modes,
+    el(
+      "div",
+      "default-head-right",
+      portButton(t, channel, { includeEnv: true, onCopy, onNotify }),
+      toggle(channel, title, onToggle),
+    ),
+  );
+
+  const enabledAndRunning = Boolean(channel.enabled) && !coreStopped;
+  const lock = enabledAndRunning ? channelLockMeta(t, effectiveChannel, "default") : null;
+  const isBadLock = Boolean(lock && lock.kind !== "verifying");
+  const active = enabledAndRunning && channel.mode !== "direct" && !lock;
+  const nodeLabel = !enabledAndRunning
+    ? t("stopped")
+    : channel.mode === "direct"
+      ? t("direct")
+      : lock
+        ? lock.kind === "verifying"
+          ? t("waiting_sample")
+          : lock.reason || lock.label
+        : channel.current_node || t("waiting_sample");
+  const titleNode = el("strong", "exit-node truncate" + (isBadLock ? " is-bad" : ""), nodeLabel);
+  titleNode.title = lock?.reason ? `${lock.label} · ${lock.reason}` : nodeLabel;
+
+  const topLine = el("div", "exit-box-top", titleNode);
+  if (lock) {
+    const pill = el("span", "fail-closed " + lock.tone, lock.label);
+    if (isBadLock) pill.title = t("blocked_hint");
+    topLine.append(pill);
+  } else if (active && channel.latency_ms != null) {
+    const gradeKey = latencyGradeKey(channel.tier);
+    const warn = channel.tier != null && channel.tier >= 2;
+    const pill = el(
+      "span",
+      "latency-split" + (warn ? " is-warn" : ""),
+      el("span", "mono", channel.latency_ms + " " + t("ms")),
+    );
+    if (gradeKey) pill.append(el("span", "latency-grade", t(gradeKey)));
+    topLine.append(pill);
+  } else if (active) {
+    topLine.append(el("span", "latency-split muted", el("span", "mono", "—")));
+  }
+
+  const metaLine = el("div", "exit-box-meta muted");
+  if (active) {
+    if (channel.pinned_node_id && onUnpin) {
+      const unpinBtn = button("exit-pin-reset", "", () => onUnpin());
+      unpinBtn.title = t("pinned_click_restore");
+      unpinBtn.setAttribute("aria-label", t("unpin_node"));
+      unpinBtn.append(icon("lock"), el("span", "", t("pinned")));
+      metaLine.append(unpinBtn);
+    } else {
+      metaLine.append(el("span", "", channel.pinned_node_id ? t("pinned") : t("auto_select")));
+    }
+    metaLine.append(
+      el("span", "meta-sep"),
+      el("span", "mono", t("dwell_label") + " " + formatDwell(t, channel.dwell_remaining_secs)),
+    );
+    if (channel.protocol) {
+      metaLine.append(el("span", "meta-sep"), el("span", "mono", String(channel.protocol).toUpperCase()));
+    }
+  } else if (enabledAndRunning && channel.exit_ip) {
+    metaLine.append(el("span", "mono", channel.exit_ip));
+  } else if (lock?.kind === "verifying") {
+    metaLine.append(el("span", "", channel.pinned_node_id ? t("pinned") : t("auto_select")));
+  } else {
+    metaLine.append(el("span", "", enabledAndRunning ? t("connecting") : t("idle")));
+  }
+
+  const exitBox = el("div", "exit-box", topLine, metaLine);
+  const regionGrid = createRegionChips({
+    t,
+    regions,
+    selected: channel.selected_regions ?? [],
+    onRegions,
+    grid: true,
+  });
+
+  const body = el("div", "card-body default-card-body", head, exitBox, regionGrid);
+  const card = el("section", "card overview-card default-card", body);
+  if (subscription) {
+    card.append(renderSubscriptionStrip(t, subscription));
+  }
+
+  const listenBadge = el("span", "listen-badge", channel.allow_lan ? t("lan_shared") : t("local_only"));
+  const footer = el("div", "card-footer");
+  if (systemProxy) {
+    const sw = createSwitchControl({
+      label: t("system_proxy"),
+      checked: Boolean(channel.take_system_proxy),
+      disabled: !onSystemProxy,
+      onToggle: (next) => onSystemProxy?.(next),
+    });
+    footer.append(el("span", "footer-switch", el("span", "", t("system_proxy")), sw), listenBadge);
+  } else {
+    footer.append(el("span", "card-footer-left", listenBadge));
+  }
+  card.append(footer);
+  return card;
 }
 
-export function createFlowStrip(t, steps, blocked) {
+export function createFlowStrip(t, steps, lockOrBlocked) {
+  const lock =
+    lockOrBlocked && typeof lockOrBlocked === "object"
+      ? lockOrBlocked
+      : lockOrBlocked
+        ? { kind: "blocked", tone: "is-bad", label: t("flow_blocked"), reason: "" }
+        : null;
+  const isBad = Boolean(lock && lock.kind !== "verifying");
   const strip = el("div", "flow-strip");
   for (const [index, step] of steps.entries()) {
     if (index) strip.append("→");
-    strip.append(el("span", step.failed ? "is-bad" : "", step.label + (step.failed ? " ×" : "")));
+    const stepFailed = isBad && Boolean(step.failed);
+    strip.append(el("span", stepFailed ? "is-bad" : "", step.label + (stepFailed ? " ×" : "")));
   }
-  if (blocked) {
-    const badge = el("strong", "fail-closed", t("fail_closed"));
+  if (isBad && lock.reason) {
+    const badge = el("strong", "fail-closed is-bad", lock.reason);
     badge.title = t("blocked_hint");
     strip.append(badge);
+  } else if (lock?.kind === "verifying" && lock.hint) {
+    strip.append(el("span", "flow-verifying-hint muted", lock.hint));
   }
   return strip;
 }
 
-export function createResidentialList({ t, channels, onToggle, onCopy, menu }) {
-  const list = el("section", "list-card");
+export function createResidentialList({
+  t,
+  channels = [],
+  coreStopped = false,
+  onToggle,
+  onCopy,
+  onNotify,
+  onVerify,
+  onApprove,
+  onAdd,
+  menu,
+}) {
+  if (!channels.length) {
+    const empty = el("section", "list-card residential-empty");
+    empty.setAttribute("aria-label", t("residential"));
+    if (onAdd) {
+      const shield = icon("shield");
+      const label = el("span", "res-empty-label muted", shield, el("span", "", t("no_channels")));
+      label.title = t("blocked_hint");
+      const cta = button("button sm primary", "", onAdd);
+      cta.append(icon("plus"), el("span", "", t("add_first_channel")));
+      empty.append(el("div", "residential-empty-inner", label, cta));
+    } else {
+      empty.append(el("div", "channel muted", t("no_channels")));
+    }
+    return empty;
+  }
+
+  const list = el("section", "list-card residential-grid");
   list.setAttribute("aria-label", t("residential"));
-  if (!channels.length) list.append(el("div", "channel muted", t("no_channels")));
+  list.dataset.count = channels.length >= 2 ? "multi" : "single";
+
   for (const ch of channels) {
+    const isRunning = !coreStopped && Boolean(ch.running);
+    const isLocked = !coreStopped && Boolean(ch.locked);
+    const lock = isLocked ? channelLockMeta(t, { ...ch, locked: true }) : null;
+    const isBadLock = Boolean(lock && lock.kind !== "verifying");
     const steps = ch.steps ?? [
       { label: ch.current_node || t("relay") },
       { label: ch.exit_ip || t("destination") },
     ];
-    const forced = ch.locked || ch.state === "bad" || steps.some(s => s.failed);
-    const strip = createFlowStrip(t, steps, ch.locked);
-    strip.hidden = !forced && !ch.expanded;
+    const forced = Boolean(isBadLock || (!coreStopped && ch.state === "bad"));
+    const showDefault = forced || Boolean(lock) || (Boolean(ch.enabled) && isRunning);
+    const strip = createFlowStrip(t, steps, lock);
+    strip.hidden = !showDefault && !ch.expanded;
     const name = button("truncate grow", ch.name, () => {
       strip.hidden = !strip.hidden;
       name.setAttribute("aria-expanded", String(!strip.hidden));
@@ -106,38 +520,86 @@ export function createResidentialList({ t, channels, onToggle, onCopy, menu }) {
     name.setAttribute("aria-expanded", String(!strip.hidden));
     name.title = ch.name + " · " + t("route");
     if (forced) name.disabled = true;
-    const ip = el("span", "mono truncate", ch.exit_ip || "—");
-    ip.title = t("observed_ip") + ": " + ip.textContent;
-    const latency = ch.latency_ms == null ? "—" : ch.latency_ms + " " + t("ms");
-    const row = el("div", "channel-row", status(t, ch), name, portButton(t, ch.port, onCopy),
-      ip, el("span", "mono muted", latency), toggle(ch, ch.name, onToggle));
+
+    let metricNode;
+    if (lock) {
+      metricNode = el("span", "fail-closed " + lock.tone, lock.label);
+      metricNode.title = isBadLock
+        ? [lock.reason, t("blocked_hint")].filter(Boolean).join(" · ")
+        : lock.hint || lock.label;
+    } else {
+      metricNode = el(
+        "span",
+        "mono muted latency-badge",
+        !isRunning || ch.latency_ms == null ? "—" : ch.latency_ms + " " + t("ms"),
+      );
+    }
+
+    const row = el(
+      "div",
+      "channel-row residential-row",
+      status(t, { ...ch, running: isRunning, locked: isLocked }),
+      name,
+      portButton(t, ch, { includeEnv: false, onCopy, onNotify }),
+      metricNode,
+      toggle(ch, ch.name, onToggle),
+    );
     if (menu) {
-      const more = createIconButton({ icon: "more", title: t("more"), size: "sm",
-        onClick: () => openPopoverMenu(more, menu(ch)) });
+      const more = createIconButton({
+        icon: "more",
+        title: t("more"),
+        size: "sm",
+        variant: "ghost",
+        onClick: () => openPopoverMenu(more, menu(ch)),
+      });
       more.setAttribute("aria-haspopup", "menu");
       row.append(more);
     }
-    list.append(el("article", "channel", row, strip));
+
+    const cell = el("article", "channel res-cell", row, strip);
+    if (isBadLock && ch.locked_reason === "ip_drift" && (onVerify || onApprove)) {
+      const actions = el("div", "res-quick-actions");
+      if (onVerify) {
+        const vb = button("button sm", "", () => onVerify(ch));
+        vb.append(icon("refresh"), el("span", "", t("verify")));
+        actions.append(vb);
+      }
+      if (onApprove) {
+        const ab = button("button sm", "", () => onApprove(ch));
+        ab.append(icon("check"), el("span", "", t("approve_edit")));
+        actions.append(ab);
+      }
+      cell.append(actions);
+    }
+    list.append(cell);
   }
   return list;
 }
 
 export function createSubscriptionBar({ t, sources, primary, onPrimary, onRefresh }) {
-  const source = sources.find(s => s.id === primary);
+  const source = sources.find((s) => s.id === primary);
   const select = createSelectControl({
-    label: t("primary"), value: primary, cls: "grow", disabled: !onPrimary || !sources.length,
-    options: [...(!source ? [["", t("primary")]] : []), ...sources.map(s => [s.id, s.name])],
+    label: t("primary"),
+    value: primary ?? "",
+    cls: "grow",
+    disabled: !onPrimary || !sources.length,
+    options: [...(!source ? [["", t("primary")]] : []), ...sources.map((s) => [s.id, s.name])],
     onChange: onPrimary,
   });
-  const refresh = createIconButton({ icon: "refresh", title: t("refresh"), spinning: source?.refreshing,
-    onClick: () => onRefresh(primary) });
+  const refresh = createIconButton({
+    icon: "refresh",
+    title: t("refresh"),
+    variant: "solid",
+    spinning: source?.refreshing,
+    onClick: () => onRefresh(primary),
+  });
   refresh.disabled = !source || !onRefresh || source.refreshing;
-  const health = el("span", "mono", source ? (source.healthy ?? "—") + "/" + source.node_count : "—");
+  const health = el("span", "mono muted latency-badge", source ? (source.healthy ?? "—") + "/" + source.node_count : "—");
   health.title = t("healthy");
   const card = el("section", "card", el("div", "channel-row", select, health, refresh));
   const quota = source?.userinfo;
   if (quota?.total > 0) {
-    const percent = Math.max(0, Math.min(100, 100 * (quota.upload + quota.download) / quota.total));
+    const percent = Math.max(0, Math.min(100, (100 * (quota.upload + quota.download)) / quota.total));
     const fill = el("span");
     fill.style.width = percent + "%";
     const meter = el("div", "quota", fill);
@@ -145,7 +607,7 @@ export function createSubscriptionBar({ t, sources, primary, onPrimary, onRefres
     meter.setAttribute("aria-label", t("quota"));
     meter.setAttribute("aria-valuenow", String(Math.round(percent)));
     meter.title = t("quota") + " " + Math.round(percent) + "%";
-    card.append(meter);
+    card.append(el("div", "quota-row", meter));
   }
   return card;
 }

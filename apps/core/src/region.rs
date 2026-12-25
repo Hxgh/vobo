@@ -1,6 +1,6 @@
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock};
-use zelu_proto::*;
+use vobo_proto::*;
 const REGIONS: &[(&str, &str, &str)] = &[
     ("HK", "香港", "🇭🇰|香港|hong ?kong|hk|hkg|九龙"),
     (
@@ -92,15 +92,24 @@ pub fn eligible(n: &ProxyNode, p: &SelectionPolicy, transit: bool) -> bool {
                 .any(|t| t.eq_ignore_ascii_case(&n.transport)))
 }
 pub fn counts<'a>(nodes: impl IntoIterator<Item = &'a ProxyNode>) -> Vec<RegionCount> {
-    let mut m = BTreeMap::new();
+    counts_with_samples(nodes, &BTreeMap::new())
+}
+pub fn counts_with_samples<'a>(
+    nodes: impl IntoIterator<Item = &'a ProxyNode>,
+    samples: &BTreeMap<String, u32>,
+) -> Vec<RegionCount> {
+    let mut m: BTreeMap<&String, RegionCount> = BTreeMap::new();
     for n in nodes {
-        m.entry(&n.region)
-            .or_insert_with(|| RegionCount {
-                code: n.region.clone(),
-                name: n.region_name.clone(),
-                count: 0,
-            })
-            .count += 1;
+        let entry = m.entry(&n.region).or_insert_with(|| RegionCount {
+            code: n.region.clone(),
+            name: n.region_name.clone(),
+            count: 0,
+            best_latency_ms: None,
+        });
+        entry.count += 1;
+        if let Some(&ms) = samples.get(&n.id).filter(|&&ms| ms > 0) {
+            entry.best_latency_ms = Some(entry.best_latency_ms.map_or(ms, |best| best.min(ms)));
+        }
     }
     m.into_values().collect()
 }

@@ -2,29 +2,29 @@
   color-scheme: light dark;
   accent-color: var(--action);
 
-  /* Typography & proportional element scale (default: md) */
-  --fs-xs: 11.5px;
-  --fs-sm: 12.5px;
-  --fs-md: 13.5px;
-  --fs-base: 14.5px;
-  --fs-lg: 16px;
-  --fs-xl: 18px;
-  --ctl-sm: 30px;
+  /* Aligned to tauri-kit & sibling ecosystem scale (default: md) */
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-base: 14px;
+  --fs-lg: 15.5px;
+  --fs-xl: 17px;
+  --ctl-sm: 28px;
   --ctl-md: 32px;
-  --ctl-input: 36px;
+  --ctl-input: 34px;
   --btn-sm: 26px;
   --btn-md: 28px;
   --btn-lg: 32px;
-  --ico-sm: 14.5px;
+  --ico-sm: 14px;
   --ico-md: 15px;
   --ico-lg: 16px;
 
   --sw-w: 28px;
   --sw-h: 16px;
   --sw-thumb: 12px;
-  --pad-card-x: 14px;
-  --pad-card-y: 9px;
-
+  --pad-card-x: 16px;
+  --pad-card-y: 12px;
+  --row-channel: 44px;
   --row-setting: 56px;
   --settings-w: 820px;
   --settings-h: 600px;
@@ -32,21 +32,23 @@
   --ctl-w: 176px;
   --dialog-top: calc(16px + env(safe-area-inset-top, 0px));
   --dialog-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-  --gutter: max(24px, calc((100% - var(--wrap, 900px)) / 2));
+  --ws-pad: 16px;
+  --gutter: max(20px, calc((100% - var(--wrap, 820px)) / 2));
 
-  font: var(--fs-md)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font: var(--fs-md)/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
   -webkit-text-size-adjust: 100%;
-  --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  --mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Shape & motion */
-  --radius-sm: 6px;
-  --radius: 10px;
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius: 11px;
   --radius-lg: 12px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 140ms;
   --dur-mid: 200ms;
 
-  /* Semantic surface, text & status roles */
+  /* Monochrome surface, ink & semantic status roles */
   --paper: #fafafa;
   --black: #0a0a0a;
   --bg: light-dark(var(--paper), #090909);
@@ -55,10 +57,11 @@
   --soft: light-dark(#ededed, #191919);
   --track: light-dark(#f0f0f0, #0d0d0d);
   --elevated: light-dark(#ffffff, #202020);
-  --thumb-off: light-dark(#ffffff, #f5f5f5);
+  --thumb-off: var(--bg);
   --thumb-on: var(--bg);
   --line: light-dark(#e5e5e5, #222222);
   --line-strong: light-dark(#d4d4d4, #333333);
+  --inset-line: color-mix(in srgb, var(--line) 78%, transparent);
   --ink: light-dark(var(--black), #f5f5f5);
   --muted: light-dark(#6b6b6b, #8f8f8f);
   --faint: light-dark(#808080, #666666);
@@ -67,13 +70,18 @@
   --action-hover: light-dark(#262626, #dcdcdc);
   --on-action: var(--bg);
 
+  --good: var(--ink);
   --warn: light-dark(#8a5a00, #c99738);
-  --warn-bg: light-dark(rgba(138, 90, 0, 0.1), rgba(201, 151, 56, 0.14));
+  --warn-bg: light-dark(rgba(138, 90, 0, 0.08), rgba(201, 151, 56, 0.12));
+  --warn-soft: color-mix(in srgb, var(--warn) 74%, var(--muted));
   --bad: light-dark(#b91c1c, #e05d5d);
-  --bad-bg: light-dark(rgba(185, 28, 28, 0.08), rgba(224, 93, 93, 0.14));
+  --bad-bg: light-dark(rgba(185, 28, 28, 0.07), rgba(224, 93, 93, 0.12));
+  --bad-soft: color-mix(in srgb, var(--bad) 72%, var(--muted));
 
-  --scrim: light-dark(rgba(0, 0, 0, 0.36), rgba(0, 0, 0, 0.56));
-
+  --scrim: light-dark(rgba(0, 0, 0, 0.36), rgba(0, 0, 0, 0.5));
+  --caption-close-bg: #c42b1c;
+  --caption-close-active: #a82518;
+  --caption-close-ink: #ffffff;
 }
 
 :root[data-theme="light"] { color-scheme: light; }
@@ -83,11 +91,11 @@
 :root[data-scale="sm"] {
   --fs-xs: 10.5px;
   --fs-sm: 11.5px;
-  --fs-md: 12.5px;
-  --fs-base: 13.5px;
-  --fs-lg: 15px;
-  --fs-xl: 17px;
-  --ctl-sm: 28px;
+  --fs-md: 12px;
+  --fs-base: 13px;
+  --fs-lg: 14.5px;
+  --fs-xl: 16px;
+  --ctl-sm: 26px;
   --ctl-md: 30px;
   --ctl-input: 32px;
   --btn-sm: 24px;
@@ -96,44 +104,49 @@
   --ico-sm: 13px;
   --ico-md: 14px;
   --ico-lg: 15px;
-
-  --pad-card-x: 12px;
-  --pad-card-y: 7px;
-
+  --sw-w: 26px;
+  --sw-h: 15px;
+  --sw-thumb: 11px;
+  --pad-card-x: 14px;
+  --pad-card-y: 10px;
+  --row-channel: 40px;
+  --row-setting: 52px;
   --settings-w: 792px;
   --settings-h: 576px;
   --settings-nav-w: 176px;
-
+  --ctl-w: 164px;
 }
 
 :root[data-scale="lg"] {
-  --fs-xs: 12.5px;
-  --fs-sm: 13.5px;
-  --fs-md: 15px;
-  --fs-base: 16px;
-  --fs-lg: 17.5px;
-  --fs-xl: 20px;
-  --ctl-sm: 34px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-base: 15px;
+  --fs-lg: 16.5px;
+  --fs-xl: 18px;
+  --ctl-sm: 32px;
   --ctl-md: 36px;
-  --ctl-input: 40px;
-  --btn-sm: 30px;
+  --ctl-input: 38px;
+  --btn-sm: 28px;
   --btn-md: 32px;
   --btn-lg: 36px;
-  --ico-sm: 16px;
-  --ico-md: 17px;
-  --ico-lg: 18px;
-
-  --pad-card-x: 16px;
-  --pad-card-y: 11px;
-
+  --ico-sm: 15px;
+  --ico-md: 16px;
+  --ico-lg: 17px;
+  --sw-w: 32px;
+  --sw-h: 18px;
+  --sw-thumb: 14px;
+  --pad-card-x: 18px;
+  --pad-card-y: 14px;
+  --row-channel: 48px;
   --row-setting: 62px;
   --settings-w: 860px;
   --settings-h: 640px;
   --settings-nav-w: 204px;
-
+  --ctl-w: 196px;
 }
 
-/* Import base.css after the shell to share both palettes and dimensions. */
+/* Map design tokens cleanly into tauri-kit variables */
 :root {
   --kit-paper: var(--paper);
   --kit-ink: var(--black);
@@ -148,11 +161,12 @@
   --kit-edge: var(--line-strong);
   --kit-muted: var(--muted);
   --kit-faint: var(--faint);
-  --kit-good: var(--ink);
+  --kit-good: var(--good);
   --kit-warn: var(--warn);
   --kit-bad: var(--bad);
-  --kit-win-close: var(--bad);
+  --kit-win-close: var(--caption-close-bg);
   --kit-control-w: var(--ctl-w);
+  --kit-bar-pad: var(--ws-pad);
   --kit-title-height: 52px;
   --kit-bar-height: var(--kit-title-height);
   --kit-mac-inset: 102px;

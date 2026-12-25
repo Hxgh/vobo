@@ -1,4 +1,4 @@
-import { createIconButton, icon } from "./icons.js";
+import { icon } from "./icons.js";
 
 import { el } from "./dom.js";
 
@@ -26,8 +26,10 @@ export function createSelectControl(opts) {
     select.append(opt);
   }
   select.addEventListener("change", () => opts.onChange(select.value));
+  const caret = icon("chevron");
+  caret.classList.add("select-caret");
   const wrapCls = opts.cls ? `select-wrap ${opts.cls}` : "select-wrap";
-  return el("div", wrapCls, select);
+  return el("div", wrapCls, select, caret);
 }
 
 /**
@@ -312,13 +314,9 @@ export function openSettingsModal(dialog, opts) {
     const title = el("h2", "", t("settings"));
     title.id = "settings-heading";
     dialog.setAttribute("aria-labelledby", title.id);
-    const closeBtn = createIconButton({
-      icon: "close",
-      title: t("close"),
-      variant: "ghost",
-      size: "md",
-      onClick: () => dialog.close(),
-    });
+    const closeBtn = el("button", "settings-done-btn", t("done"));
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => dialog.close());
     closeBtn.dataset.settingFocus = "close";
     dialog.append(el("div", "dialog-header settings-header", title, closeBtn));
 
@@ -364,9 +362,15 @@ export function openSettingsModal(dialog, opts) {
     sectionEls = new Map();
     const sectionNodes = currentSections.map((sec) => {
       const groupNodes = sec._groups.map((grp) => {
-        const list = el("div", "list-card settings-list", ...grp.items);
-        if (!grp.title) return list;
-        return el("div", "settings-group", el("div", "settings-group-title", grp.title), list);
+        const listCls = grp.cls ? `list-card settings-list ${grp.cls}` : "list-card settings-list";
+        const list = el("div", listCls, ...grp.items);
+        if (!grp.title && !grp.action) return list;
+        const head = grp.action
+          ? el("div", "settings-group-header",
+            el("div", "settings-group-title", grp.title || ""),
+            grp.action)
+          : el("div", "settings-group-title", grp.title);
+        return el("div", "settings-group", head, list);
       });
       const wrap = el(
         "section",

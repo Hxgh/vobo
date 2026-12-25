@@ -9,13 +9,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use url::Url;
-use zelu_proto::*;
+use vobo_proto::*;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
     pub nodes: Vec<ProxyNode>,
     pub userinfo: Option<SubscriptionUserinfo>,
     pub refreshed: u64,
+    #[serde(default)]
+    pub url_hash: Option<String>,
 }
 pub type Cache = BTreeMap<String, CacheEntry>;
 pub fn userinfo(s: &str) -> Option<SubscriptionUserinfo> {
@@ -195,6 +197,7 @@ async fn fetch(source: &SubscriptionSource, proxy: Option<&str>) -> Result<Cache
         nodes: parse(&source.id, std::str::from_utf8(&bytes)?)?,
         userinfo,
         refreshed: crate::now(),
+        url_hash: Some(format!("{:x}", Sha256::digest(source.url.as_bytes()))),
     })
 }
 pub async fn refresh(

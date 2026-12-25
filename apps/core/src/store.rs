@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
-const HEADER: &[u8] = b"ZELU\x01";
+const HEADER: &[u8] = b"VOBO\x01";
 #[derive(Clone)]
 pub struct Store(pub PathBuf, Option<XChaCha20Poly1305>);
 pub const CONFIG: &str = "config.json";

@@ -2,9 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { SHARED_COPY, createI18n } from "./i18n.js";
-import { createTrigram, icon } from "./icons.js";
-import { createResidentialList, createRegionChips } from "./channel-views.js";
-import { createTrafficChart, createConnectionTable, createDiagnosticTimeline } from "./diag-views.js";
+import { createBrandMark, icon } from "./icons.js";
+import {
+  buildEnvCommand,
+  buildProxyUrl,
+  createDefaultChannelCard,
+  createRegionChips,
+  createResidentialList,
+} from "./channel-views.js";
+import {
+  createConnectionTable,
+  createDiagnosticLayers,
+  createDiagnosticTimeline,
+  createTrafficChart,
+} from "./diag-views.js";
+import {
+  createNodesView,
+  filterNodes,
+  formatDwell,
+  latencyGradeKey,
+} from "./node-views.js";
+import {
+  BUILTIN_RULE_SETS,
+  createRulesView,
+  filterRules,
+  formatRelativeTime,
+  ruleTargetKind,
+} from "./rule-views.js";
+import { parseSubscriptionQr } from "./qr.js";
+import { listenerAuth } from "./editors.js";
+import { VOBO_DEFAULTS, parseThresholds, proxyUrl, routeSteps } from "./workspace.js";
+import { DURATION_PRESETS, decomposeDuration, formatDuration, uid } from "./forms.js";
 
 const read = name => readFileSync(new URL(name, import.meta.url), "utf8");
 const modules = readdirSync(new URL(".", import.meta.url)).filter(file => file.endsWith(".js"));
@@ -13,12 +41,13 @@ test("all ESM modules import without a browser", async () => {
   for (const file of modules) await import("./" + file);
 });
 
-test("all bilingual pairs, literal UI keys and seven causes resolve in one language", () => {
+test("all bilingual pairs, literal UI keys and seven causes resolve in one language without web_* leftovers", () => {
   const i18n = createI18n();
   const changes = [];
   i18n.setLocale("en");
   const off = i18n.onChange(lang => changes.push(lang));
   for (const [key, pair] of Object.entries(SHARED_COPY)) {
+    assert.ok(!key.startsWith("web_"), "unexpected web_* key: " + key);
     assert.equal(pair.length, 2, key);
     assert.match(pair[0], /\p{Script=Han}/u, key);
     assert.doesNotMatch(pair[0], /[a-z]/i, key);
@@ -27,24 +56,26 @@ test("all bilingual pairs, literal UI keys and seven causes resolve in one langu
     assert.equal(i18n.t(key), pair[1]);
   }
   for (const file of modules) {
-    for (const [, key] of read(file).matchAll(/\bt\("([^"]+)"\)/g)) {
+    const src = read(file);
+    assert.doesNotMatch(src, /\bweb_(?:enabled|allow_lan|port|status|copy_manual)\b/, file);
+    for (const [, key] of src.matchAll(/\bt\("([^"]+)"\)/g)) {
       assert.ok(Object.hasOwn(SHARED_COPY, key), file + ": " + key);
     }
   }
   for (let i = 1; i <= 7; i++) {
-    assert.ok(SHARED_COPY["diag_" + i] && SHARED_COPY["fix_" + i]);
+    assert.ok(SHARED_COPY["diag_" + i] && SHARED_COPY["fix_" + i] && SHARED_COPY["diag_layer_" + i]);
   }
-  assert.equal(i18n.t("brand"), "Zelu");
+  assert.equal(i18n.t("brand"), "Vobo");
   i18n.setLocale("zh-CN");
   for (const [key, pair] of Object.entries(SHARED_COPY)) assert.equal(i18n.t(key), pair[0]);
-  assert.equal(i18n.t("brand"), "择流");
+  assert.equal(i18n.t("brand"), "伏波");
   off();
   i18n.setLocale("auto");
   assert.deepEqual(changes, ["zh-CN"]);
   i18n.destroy();
 });
 
-test("CSS imports, delimiters, token references and color boundaries", () => {
+test("CSS imports, delimiters, token references and monochrome color boundaries", () => {
   const files = readdirSync(new URL("./styles/", import.meta.url)).filter(f => f.endsWith(".css"));
   const tokens = read("styles/tokens.css");
   for (const name of ["base.css", ...files.map(f => "styles/" + f)]) {
@@ -56,10 +87,10 @@ test("CSS imports, delimiters, token references and color boundaries", () => {
       if ("})]".includes(c)) assert.equal(stack.pop(), { "}": "{", ")": "(", "]": "[" }[c], name);
     }
     assert.deepEqual(stack, [], name);
-    if (name !== "styles/tokens.css") assert.doesNotMatch(css, /#[a-f\d]{3,8}\b|(?:rgb|hsl)a?\s*\(/i);
-    assert.doesNotMatch(css, /gradient\(|box-shadow:|backdrop-filter:/i);
+    if (name !== "styles/tokens.css") assert.doesNotMatch(css, /#[a-f\d]{3,8}\b|(?:rgb|hsl)a?\s*\(/i, name);
+    assert.doesNotMatch(css, /gradient\(|box-shadow:|backdrop-filter:/i, name);
     for (const [, token] of css.matchAll(/var\((--[\w-]+)\)/g)) {
-      assert.ok(tokens.includes(token + ":"), token);
+      assert.ok(tokens.includes(token + ":"), name + ": " + token);
     }
   }
 });
@@ -71,6 +102,20 @@ class NodeStub {
   attrs = {};
   dataset = {};
   style = {};
+  classList = {
+    add: (...names) => {
+      const cur = new Set(String(this.className || "").split(/\s+/).filter(Boolean));
+      for (const n of names) cur.add(n);
+      this.className = [...cur].join(" ");
+    },
+    toggle: (name, force) => {
+      const cur = new Set(String(this.className || "").split(/\s+/).filter(Boolean));
+      const next = force === undefined ? !cur.has(name) : Boolean(force);
+      if (next) cur.add(name);
+      else cur.delete(name);
+      this.className = [...cur].join(" ");
+    },
+  };
   setAttribute(k, v) { this.attrs[k] = String(v); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
@@ -79,6 +124,10 @@ class NodeStub {
   find(tag) {
     return [this, ...this.children.flatMap(child => child instanceof NodeStub ? child.find(tag) : [])]
       .filter(node => node.tag === tag);
+  }
+  findClass(cls) {
+    const has = String(this.className || "").split(/\s+/).includes(cls);
+    return [...(has ? [this] : []), ...this.children.flatMap(child => child instanceof NodeStub ? child.findClass(cls) : [])];
   }
 }
 function mockDocument(ctx) {
@@ -89,27 +138,60 @@ function mockDocument(ctx) {
   ctx.after(() => { delete globalThis.document; });
 }
 
-test("Kan mark has five exact rectangles and three states; all glyphs are distinct", ctx => {
+test("A1 split-fork mark has two exact filled paths and four states; all glyphs are distinct", ctx => {
   mockDocument(ctx);
-  const { el, setState } = createTrigram();
+  const { el, setState } = createBrandMark();
   assert.equal(el.attrs.viewBox, "0 0 64 64");
+  assert.equal(el.attrs.fill, "currentColor");
+  assert.equal(el.attrs["stroke-width"], undefined);
   assert.equal(el.attrs["data-state"], "idle");
-  assert.deepEqual(el.children.map(rect => {
-    assert.equal(rect.tag, "rect");
-    assert.equal(rect.attrs.rx, undefined);
-    return ["x", "y", "width", "height"].map(k => Number(rect.attrs[k]));
-  }), [[8,9,20,10], [36,9,20,10], [8,27,48,10], [8,45,20,10], [36,45,20,10]]);
-  for (const state of ["connecting", "active"]) {
+  assert.deepEqual(el.children.map(path => {
+    assert.equal(path.tag, "path");
+    return [path.attrs["data-part"], path.attrs.d];
+  }), [
+    ["primary", "M8 27.5H20.136L36.136 11.5H56V20.5H39.864L23.864 36.5H8Z"],
+    ["isolated", "M33.182 36.818L39.864 43.5H56V52.5H36.136L26.818 43.182Z"],
+  ]);
+  for (const state of ["connecting", "active", "degraded"]) {
     setState(state);
     assert.equal(el.attrs["data-state"], state);
   }
-  const names = "link unlink refresh activity settings shield globe server sliders plus close copy check alert xCircle clock trash edit console home window info more chevron gauge lock search smartphone layers".split(" ");
+  const names = "link unlink refresh activity settings shield globe server sliders plus close copy check alert xCircle clock trash edit console home window info more chevron gauge lock pin search smartphone layers download upload camera arrowRight terminal logout".split(" ");
   assert.equal(new Set(names.map(name => JSON.stringify(icon(name).children))).size, names.length);
 });
 
-test("region toggles preserve selections and locked routes stay visible", ctx => {
+test("parseSubscriptionQr accepts valid schemes and rejects unsafe schemes", () => {
+  assert.deepEqual(parseSubscriptionQr("https://example.com/sub?token=1"), {
+    url: "https://example.com/sub?token=1",
+  });
+  assert.deepEqual(
+    parseSubscriptionQr("clash://install-config?url=https%3A%2F%2Fexample.com%2Fprofile.yaml&name=Alpha"),
+    { url: "https://example.com/profile.yaml", name: "Alpha" },
+  );
+  assert.deepEqual(
+    parseSubscriptionQr("clashmeta://install-config?url=http%3A%2F%2Fexample.com%2Fc.yaml"),
+    { url: "http://example.com/c.yaml" },
+  );
+  const encoded = Buffer.from("https://example.com/s.yaml", "utf8").toString("base64url");
+  assert.deepEqual(parseSubscriptionQr(`sub://${encoded}#Beta%20One`), {
+    url: "https://example.com/s.yaml",
+    name: "Beta One",
+  });
+  for (const bad of ["", "javascript:alert(1)", "data:text/plain,hi", "file:///etc/passwd", "ftp://example.com/a", "clash://install-config?url=javascript%3Aalert(1)", "sub://not-a-url"]) {
+    assert.throws(() => parseSubscriptionQr(bad), bad);
+  }
+});
+
+test("overview cards, proxy commands, region grid and residential states", ctx => {
   mockDocument(ctx);
   const t = key => key;
+  assert.equal(buildProxyUrl("http", { port: 7890 }), "http://127.0.0.1:7890");
+  assert.equal(
+    buildEnvCommand({ port: 7890 }, false),
+    "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7890",
+  );
+  assert.match(buildEnvCommand({ port: 7890 }, true), /\$env:HTTPS_PROXY=/);
+
   let selection;
   const chips = createRegionChips({ t, regions: [{ code: "b", name: "B", count: 2 }],
     selected: ["a"], onRegions: next => { selection = next; } });
@@ -117,25 +199,215 @@ test("region toggles preserve selections and locked routes stay visible", ctx =>
   assert.deepEqual(selection, ["a", "b"]);
   chips.children[0].click();
   assert.deepEqual(selection, []);
-  const list = createResidentialList({ t, channels: [{ name: "A", locked: true, port: 7898,
-    steps: [{ label: "relay", failed: true }] }] });
-  const strip = list.children[0].children[1];
+
+  const grid = createRegionChips({
+    t,
+    grid: true,
+    regions: [{ code: "hk", name: "HK", count: 3, best_latency_ms: 42 }],
+    selected: [],
+    onRegions: () => {},
+  });
+  assert.equal(grid.className, "region-grid");
+  assert.equal(grid.children[1].findClass("region-metric")[0].children[0], "42ms");
+
+  let unpinned = false;
+  const defaultCard = createDefaultChannelCard({
+    t,
+    systemProxy: true,
+    channel: {
+      id: "default",
+      enabled: true,
+      mode: "smart",
+      port: 7890,
+      current_node: "HK 01",
+      latency_ms: 46,
+      tier: 0,
+      protocol: "vless",
+      dwell_remaining_secs: 125,
+      pinned_node_id: "n1",
+    },
+    regions: [{ code: "hk", name: "HK", count: 3, best_latency_ms: 46 }],
+    onUnpin: () => { unpinned = true; },
+  });
+  assert.equal(defaultCard.findClass("latency-grade")[0].children[0], "grade_fast");
+  defaultCard.findClass("exit-pin-reset")[0].click();
+  assert.equal(unpinned, true);
+  assert.equal(defaultCard.findClass("card-footer-cta").length, 0);
+  assert.equal(defaultCard.findClass("footer-switch").length, 1);
+  assert.equal(defaultCard.findClass("listen-badge").length, 1);
+
+  const stoppedCard = createDefaultChannelCard({
+    t,
+    coreStopped: true,
+    channel: {
+      id: "default",
+      enabled: true,
+      mode: "smart",
+      port: 7890,
+      current_node: "HK 01",
+      latency_ms: 46,
+      tier: 0,
+    },
+  });
+  assert.equal(stoppedCard.findClass("exit-node")[0].children[0], "stopped");
+  assert.equal(stoppedCard.findClass("latency-split").length, 0);
+
+  const defaultVerifyingCard = createDefaultChannelCard({
+    t,
+    channel: {
+      id: "default",
+      enabled: true,
+      running: true,
+      locked: true,
+      locked_reason: null,
+      mode: "smart",
+      port: 7890,
+    },
+  });
+  assert.equal(defaultVerifyingCard.findClass("exit-node")[0].children[0], "waiting_sample");
+  assert.equal(defaultVerifyingCard.findClass("fail-closed")[0].children[0], "testing_nodes");
+
+  const defaultWithSub = createDefaultChannelCard({
+    t,
+    channel: { id: "default", enabled: true, mode: "smart", port: 7890 },
+    subscription: {
+      sources: [{ id: "s1", name: "Alpha", node_count: 10, healthy: 8, userinfo: { upload: 1024, download: 1024, total: 8192 } }],
+      primary: "s1",
+      onPrimary: () => {},
+      onRefresh: () => {},
+    },
+  });
+  assert.equal(defaultWithSub.findClass("default-sub-bar").length, 1);
+  assert.equal(defaultWithSub.findClass("policy-kv").length, 0);
+  assert.equal(defaultWithSub.findClass("text-action").length, 0);
+  assert.equal(defaultWithSub.findClass("sub-switcher-static").length, 1);
+  assert.equal(defaultWithSub.findClass("sub-switcher").length, 0);
+  assert.equal(defaultWithSub.findClass("quota").length, 1);
+
+  const defaultWithMultiSub = createDefaultChannelCard({
+    t,
+    channel: { id: "default", enabled: true, mode: "smart", port: 7890 },
+    subscription: {
+      sources: [
+        { id: "s1", name: "Alpha", node_count: 10, healthy: 8 },
+        { id: "s2", name: "Beta", node_count: 5, healthy: 4 },
+      ],
+      primary: "s1",
+      onPrimary: () => {},
+      onRefresh: () => {},
+      onAddSubscription: () => {},
+      onManageSubscriptions: () => {},
+      onEditPolicy: () => {},
+    },
+  });
+  assert.equal(defaultWithMultiSub.findClass("sub-switcher").length, 1);
+  assert.equal(defaultWithMultiSub.findClass("sub-switcher-static").length, 0);
+  assert.equal(defaultWithMultiSub.findClass("quota").length, 0);
+  assert.equal(defaultWithMultiSub.findClass("text-action").length, 2);
+
+  const emptyRes = createResidentialList({ t, channels: [], onAdd: () => {} });
+  assert.equal(emptyRes.findClass("residential-empty-inner").length, 1);
+  assert.equal(emptyRes.findClass("res-empty-label").length, 1);
+
+  const multiRes = createResidentialList({
+    t,
+    channels: [
+      { id: "r1", name: "A", enabled: true, running: false, locked: true, locked_reason: "ip_drift", port: 7898, steps: [{ label: "relay", failed: true }] },
+      { id: "r2", name: "B", enabled: true, running: true, locked: false, port: 7899, latency_ms: 88 },
+      { id: "r3", name: "C", enabled: true, running: true, locked: true, port: 7900, steps: [{ label: "relay", failed: false }, { label: "exit", failed: false }] },
+    ],
+    onVerify: () => {},
+    onApprove: () => {},
+  });
+  assert.equal(multiRes.dataset.count, "multi");
+  const strip = multiRes.children[0].children[1];
   assert.equal(strip.hidden, false);
   assert.equal(strip.children[0].children[0], "relay ×");
-  assert.equal(strip.children.at(-1).children[0], "fail_closed");
+  assert.equal(strip.children.at(-1).children[0], "reason_ip_drift");
+  assert.equal(multiRes.children[0].findClass("fail-closed")[0].children[0], "flow_intercepted");
+  assert.equal(multiRes.children[1].children[1].hidden, false);
+  assert.equal(multiRes.findClass("res-quick-actions")[0].find("button").length, 2);
+  const verifyPill = multiRes.children[2].findClass("fail-closed")[0];
+  assert.match(verifyPill.className, /is-warn/);
+  assert.equal(verifyPill.children[0], "verifying");
+  assert.equal(multiRes.children[2].children[1].findClass("fail-closed").length, 0);
+  assert.equal(multiRes.children[2].children[1].findClass("flow-verifying-hint")[0].children[0], "verifying_hint");
+
+  const stoppedRes = createResidentialList({
+    t,
+    coreStopped: true,
+    channels: [{ id: "r2", name: "B", enabled: true, running: true, locked: false, port: 7899, latency_ms: 88 }],
+  });
+  assert.equal(stoppedRes.findClass("latency-badge")[0].children[0], "—");
+  assert.equal(stoppedRes.children[0].children[1].hidden, true);
 });
 
-test("bounded traffic plot, individual disconnect and diagnostic advice", ctx => {
+test("nodes and rules views filter cleanly and default rules fold is collapsed", ctx => {
   mockDocument(ctx);
   const t = key => key;
+  assert.equal(latencyGradeKey(0), "grade_fast");
+  assert.equal(latencyGradeKey(1), "grade_good");
+  assert.equal(latencyGradeKey(2), "grade_slow");
+  assert.equal(latencyGradeKey(3), "grade_high");
+  assert.equal(formatDwell(t, 0), "dwell_stable");
+  assert.equal(formatDwell(t, 125), "2m 05s");
+
+  const nodes = [
+    { id: "1", name: "HK Alpha", region: "hk", region_name: "HK", protocol: "vless", multiplier: 1, latency_ms: 40, tier: 0, cooldown_remaining_secs: 0, selected: true },
+    { id: "2", name: "JP Beta", region: "jp", region_name: "JP", protocol: "trojan", multiplier: 1.5, latency_ms: 280, tier: 2, cooldown_remaining_secs: 45 },
+  ];
+  assert.equal(filterNodes(nodes, { filter: "fast" }).length, 1);
+  assert.equal(filterNodes(nodes, { filter: "cooldown" }).length, 1);
+  assert.equal(filterNodes(nodes, { query: "trojan" }).length, 1);
+  const nodesView = createNodesView({ t, status: { default_channel: { current_node: "HK Alpha" } }, nodes, onPin: () => {} });
+  assert.equal(nodesView.find("table").length, 1);
+  assert.equal(nodesView.find("col").length, 6);
+  assert.equal(nodesView.findClass("selection-strip-main").length, 1);
+  assert.equal(nodesView.findClass("narrow-row").length, 2);
+  const tableRows = nodesView.find("tbody")[0].find("tr");
+  assert.equal(tableRows[0].find("button")[0].disabled, false);
+  assert.equal(tableRows[0].findClass("pin-btn")[0].attrs["aria-pressed"], "false");
+  assert.equal(tableRows[1].find("button")[0].disabled, true);
+
+  assert.equal(BUILTIN_RULE_SETS.length, 5);
+  assert.equal(ruleTargetKind({ residential: "r1" }), "residential");
+  assert.equal(formatRelativeTime(t, null), "rules_updated_builtin");
+  assert.equal(formatRelativeTime(t, 1000, 1030), "just_now");
+  const rules = [
+    { id: "a", enabled: true, match_type: "domain_suffix", pattern: "example.com", target: { residential: "r1" }, remark: "work" },
+    { id: "b", enabled: true, match_type: "ip_cidr", pattern: "192.0.2.0/24", target: "direct", remark: "" },
+  ];
+  assert.equal(filterRules(rules, { action: "residential", channels: [{ id: "r1", name: "Home" }] }).length, 1);
+  assert.equal(filterRules(rules, { query: "home", channels: [{ id: "r1", name: "Home" }] }).length, 1);
+  const rulesView = createRulesView({ t, config: { rules, residential_channels: [{ id: "r1", name: "Home" }] }, status: {} });
+  const fold = rulesView.find("details")[0];
+  assert.equal(fold.open, false);
+  const builtinCells = rulesView.findClass("builtin-rule-cell");
+  assert.equal(builtinCells.length, 5);
+  assert.equal(builtinCells[0].title, "geosite-private");
+  assert.equal(builtinCells[0].findClass("builtin-rule-name")[0].children[0], "builtin_rs_private_domain");
+  assert.equal(rulesView.findClass("builtin-source-desc")[0].children[0], "rules_source_desc");
+});
+
+test("bounded traffic plot, 7-layer diagnostics, individual disconnect and timeline", ctx => {
+  mockDocument(ctx);
+  const t = key => key;
+  const healthyLayers = createDiagnosticLayers({ t, diagnostic: null });
+  assert.equal(healthyLayers.findClass("diag-layer-cell").length, 7);
+  assert.equal(healthyLayers.findClass("diag-layer-summary").length, 0);
+  const layers = createDiagnosticLayers({ t, diagnostic: { layer: "ip_drift", action: "verify" } });
+  assert.equal(layers.findClass("diag-layer-cell").length, 7);
+  assert.match(layers.findClass("diag-layer-cell")[5].className, /is-bad/);
+  assert.equal(layers.findClass("diag-layer-summary").length, 1);
+
   const chart = createTrafficChart({ t, capacity: 2 });
   for (const up of [100, 1, 2]) chart.update({ up, down: 4, uploadTotal: 10, downloadTotal: 20 });
   const lines = chart.el.find("polyline");
-  assert.deepEqual(lines.map(line => line.attrs.points), ["0,2 600,2", "0,104 600,70"]);
+  assert.deepEqual(lines.map(line => line.attrs.points), ["0,16 600,16", "0,100 600,72"]);
   const sampled = createTrafficChart({ t });
   sampled.update({ timestamp: 1, up: 2, down: 4 });
   sampled.update({ timestamp: 3, up: 2, down: 4 });
-  assert.equal(sampled.el.find("span")[1].children[0], "total ≈ 8 B");
+  assert.equal(sampled.el.find("span")[2].children[0], "total ≈ 8 B");
   let stopped;
   const table = createConnectionTable({ t, connections: [{ id: "one" }, { id: "two" }],
     onDisconnect: id => { stopped = id; } });
@@ -145,25 +417,63 @@ test("bounded traffic plot, individual disconnect and diagnostic advice", ctx =>
   assert.equal(list.find("div")[0].children[0], "diag_6 · fix_6");
 });
 
-import { listenerAuth } from "./editors.js";
-import { proxyUrl, routeSteps } from "./workspace.js";
-test("LAN cannot open without access control and credentials are URL encoded",()=>{
-  const t=k=>k;
-  assert.throws(()=>listenerAuth("","",true," ",t),/access_hint/);
-  assert.throws(()=>listenerAuth("a:b","x",true,"",t),/invalid/);
-  assert.deepEqual(listenerAuth("","",true,"192.0.2.0/24, 203.0.113.9/32",t).allowed_ips,["192.0.2.0/24","203.0.113.9/32"]);
-  const channel=listenerAuth("a@b","a/b?",false,"",t);
-  assert.equal(proxyUrl({...channel,port:17890}),"socks5://a%40b:a%2Fb%3F@127.0.0.1:17890");
+test("LAN cannot open without access control and credentials are URL encoded", () => {
+  const t = k => k;
+  assert.throws(() => listenerAuth("", "", true, " ", t), /access_hint/);
+  assert.throws(() => listenerAuth("a:b", "x", true, "", t), /invalid/);
+  assert.deepEqual(listenerAuth("", "", true, "192.0.2.0/24, 203.0.113.9/32", t).allowed_ips, ["192.0.2.0/24", "203.0.113.9/32"]);
+  const channel = listenerAuth("a@b", "a/b?", false, "", t);
+  assert.equal(proxyUrl({ ...channel, port: 17890 }), "socks5://a%40b:a%2Fb%3F@127.0.0.1:17890");
+  assert.deepEqual(parseThresholds("120, 250，500", t), [120, 250, 500]);
+  assert.throws(() => parseThresholds("250, 120", t), /invalid/);
+  assert.throws(() => parseThresholds("", t), /invalid/);
+  const a = uid(), b = uid();
+  assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(a, b);
 });
-test("failed hop comes only from the reported cause",()=>{
-  for(const [layer,failures] of [["transit",[true,false]],["residential",[false,true]],["ip_drift",[false,true]],["network",[false,false]]]){
-    assert.deepEqual(routeSteps(k=>k,{locked:true},{layer}).map(s=>s.failed),failures);
+
+test("failed hop comes only from the reported cause", () => {
+  for (const [layer, failures] of [["transit", [true, false]], ["residential", [false, true]], ["ip_drift", [false, true]], ["network", [false, false]]]) {
+    assert.deepEqual(routeSteps(k => k, { locked: true }, { layer }).map(s => s.failed), failures);
   }
+  assert.deepEqual(routeSteps(k => k, { locked: true, locked_reason: "residential" }, { layer: "transit" }).map(s => s.failed), [false, true]);
 });
-test("shared views never interpret a subscription name as markup",ctx=>{
+
+test("shared views never interpret a subscription name as markup", ctx => {
   mockDocument(ctx);
-  const name="<img src=x onerror=alert(1)>";
-  const list=createResidentialList({t:k=>k,channels:[{name,port:17890}]});
-  assert.equal(list.find("button")[0].children[0],name);
-  for(const file of modules)assert.doesNotMatch(read(file),/innerHTML|insertAdjacentHTML/);
+  const name = "<img src=x onerror=alert(1)>";
+  const list = createResidentialList({ t: k => k, channels: [{ name, port: 17890 }] });
+  assert.equal(list.find("button")[0].children[0], name);
+  for (const file of modules) assert.doesNotMatch(read(file), /innerHTML|insertAdjacentHTML/);
+});
+
+test("duration helpers, presets and VOBO_DEFAULTS stay consistent", () => {
+  const t = k => k;
+  assert.equal(formatDuration(t, 0), "manual_only");
+  assert.equal(formatDuration(t, 0, { zeroLabel: t("disabled_short") }), "disabled_short");
+  assert.equal(formatDuration(t, 30), "30 sec");
+  assert.equal(formatDuration(t, 300), "5 minutes_unit");
+  assert.equal(formatDuration(t, 43200), "12 hours");
+  assert.equal(formatDuration(t, 86400), "1 days_unit");
+  assert.equal(formatDuration(t, 90), "90 sec");
+
+  assert.deepEqual(decomposeDuration(86400), { amount: 1, unit: "d" });
+  assert.deepEqual(decomposeDuration(7200), { amount: 2, unit: "h" });
+  assert.deepEqual(decomposeDuration(180), { amount: 3, unit: "m" });
+  assert.deepEqual(decomposeDuration(90), { amount: 90, unit: "s" });
+
+  for (const [name, list] of Object.entries(DURATION_PRESETS)) {
+    assert.ok(list.length >= 3, name);
+    for (let i = 1; i < list.length; i++) {
+      assert.ok(list[i] > list[i - 1], `${name}[${i}] not strictly ascending`);
+    }
+  }
+
+  assert.equal(VOBO_DEFAULTS.listen_port, 7890);
+  assert.equal(VOBO_DEFAULTS.rule_update_interval_secs, 86400);
+  assert.equal(VOBO_DEFAULTS.sample_interval_secs, 60);
+  assert.deepEqual(VOBO_DEFAULTS.latency_thresholds_ms, [600, 900, 1500]);
+  assert.equal(VOBO_DEFAULTS.degrade_confirm_count, 2);
+  assert.equal(VOBO_DEFAULTS.min_dwell_secs, 300);
+  assert.equal(VOBO_DEFAULTS.circuit_breaker_base_secs, 120);
 });

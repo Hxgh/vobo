@@ -1,7 +1,7 @@
 use crate::{compiler::Probe, controller::Controller, rules, selector::Samples};
 use anyhow::{Result, ensure};
 use std::{net::IpAddr, time::Instant};
-use zelu_proto::*;
+use vobo_proto::*;
 pub const TEST_URL: &str = "https://www.gstatic.com/generate_204";
 pub async fn sample(controller: &Controller, names: Vec<String>) -> Samples {
     let mut tasks = tokio::task::JoinSet::new();
@@ -109,9 +109,6 @@ pub(crate) async fn evaluate(
             }
             Err(_) => {
                 issue = DiagnosticLayer::Residential;
-                if old == Some(name) {
-                    return Ok((status, Some(issue), None));
-                }
             }
         }
     }

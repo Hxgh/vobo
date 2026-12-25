@@ -1,7 +1,9 @@
 [package]
-name = "zelu-desk"
+name = "vobo-desk"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/Hxgh/vobo"
 publish = false
 
 [lib]
@@ -21,15 +23,16 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 webpki-roots = "1"
 sha2 = "0.10"
+rqrr = "0.9"
 tokio = { version = "1", features = ["fs", "io-util", "sync", "signal", "time", "macros", "net", "rt", "rt-multi-thread"] }
-zelu-core = { path = "../../../apps/core" }
-zelu-proto = { path = "../../../packages/proto" }
+vobo-core = { path = "../../../apps/core" }
+vobo-proto = { path = "../../../packages/proto" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 anyhow = "1"
 libloading = "0.8"
-tauri-plugin-zelu = { path = "mobile" }
+tauri-plugin-vobo = { path = "mobile" }
 
 [features]
 default = ["custom-protocol"]

@@ -15,10 +15,15 @@ async function boot() {
   applyTheme("system");
   watchSystemTheme(() => applyTheme("system"));
   const main = el("main");
-  const header = topbar(t, () => workspace.power(), () => workspace.diagnostics(), () => workspace.network());
+  const header = topbar(
+    t,
+    () => workspace.recheck(),
+    () => workspace.toggleCore(),
+    () => workspace.diagnostics(),
+  );
   root.replaceChildren(header.bar, main);
   const workspace = await createWorkspace({
-    root: main, t, transport, systemProxy: false, onChange: header.draw,
+    root: main, t, transport, systemProxy: false, canCameraScan: true, onChange: header.draw,
   });
   await onBackButtonPress(() => {
     if (isPopoverOpen()) return closePopoverMenu();

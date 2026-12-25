@@ -1,43 +1,136 @@
 import { el, button } from "./dom.js";
-import { field, select, modal, toggle, confirmAction } from "./forms.js";
+import { DURATION_PRESETS, durationField, formatDuration, field, select, modal, toggle, confirmAction, uid } from "./forms.js";
 import { bytes } from "./diag-views.js";
 import { createRegionChips } from "./channel-views.js";
 import { createIconButton } from "./icons.js";
+import { attachQrImport } from "./qr.js";
 
-export const uid = () => crypto.randomUUID();
+export { uid };
 const group = (...items) => el("div", "editor-group", ...items);
+const section = (title, body, action) =>
+  el(
+    "div",
+    "editor-section-wrap",
+    action
+      ? el("div", "settings-group-header", el("div", "editor-section-title", title), action)
+      : el("div", "editor-section-title", title),
+    body,
+  );
 const pair = () => el("div", "pair");
 const value = (input) => input.value.trim();
 const remove = (t, text, fn) =>
-  createIconButton({ icon: "trash", title: t("delete"), onClick: () => confirmAction(t, text, fn) });
+  createIconButton({
+    icon: "trash",
+    title: t("delete"),
+    size: "sm",
+    variant: "ghost",
+    onClick: () => confirmAction(t, text, fn),
+  });
 
-export function subscriptions({ t, config, commit, refresh, run }) {
-  const m = modal(t, "subscriptions");
+export function openSubscriptionEditor(
+  { t, config, commit, refresh, run, transport, canCameraScan = false, onNotify },
+  source,
+  onSaved,
+) {
+  const id = source?.id ?? uid();
+  const e = modal(t, source ? "edit" : "add_subscription", async () => {
+    const address = value(url);
+    const subName = value(name) || new URL(address).hostname;
+    const changed = source?.url !== address;
+    await commit((c) => {
+      const next = {
+        ...source,
+        id,
+        name: subName,
+        url: address,
+        priority: +priority.value,
+        update_interval_secs: refreshInterval.getValue(),
+        enabled: enabled(),
+      };
+      if (source) c.subscriptions[c.subscriptions.findIndex((s) => s.id === id)] = next;
+      else c.subscriptions.push(next);
+      c.default_channel.active_subscription_id ??= id;
+    });
+    onSaved?.();
+    if (changed) await run(() => refresh(id));
+  }, { wide: true });
+  const formCard = group();
+  const name = field(formCard, t("name"), source?.name, "text", false);
+  const url = field(formCard, t("subscription_url"), source?.url, "url");
+  url.placeholder = "https://example.com/…";
+  url.pattern = "https?://.+";
+  const qrWrap = el("div");
+  const offQr = attachQrImport({
+    t,
+    container: qrWrap,
+    pasteTarget: e.dialog,
+    urlInput: url,
+    nameInput: name,
+    decodeQr: transport?.decodeQr,
+    canCameraScan,
+    onNotice: (msg) => onNotify?.(msg, "info"),
+    onError: (msg) => { e.error.textContent = msg; },
+  });
+  e.dialog.addEventListener("close", offQr, { once: true });
+  if (qrWrap.childNodes.length) formCard.append(qrWrap);
+  const row = pair();
+  const priority = field(row, t("priority"), source?.priority ?? config.subscriptions.length, "number");
+  priority.min = "0";
+  const refreshInterval = durationField(
+    row,
+    t,
+    t("refresh_interval_short"),
+    source?.update_interval_secs ?? 43200,
+    {
+      presets: DURATION_PRESETS.subscription,
+      min: 0,
+      max: 31536000,
+      zeroLabel: t("manual_only"),
+      title: t("zero_disables"),
+    },
+  );
+  formCard.append(row);
+  const enabled = toggle(formCard, t("enable"), source?.enabled ?? true);
+  e.body.append(formCard);
+  e.show();
+}
+
+export function subscriptions(ctx) {
+  const { t, config, commit, refresh, run } = ctx;
+  const m = modal(t, "subscriptions", null, { wide: true });
   const d = config.default_channel;
+  const editor = (source) => openSubscriptionEditor(ctx, source, () => m.dialog.close());
   const redraw = () => {
     m.body.replaceChildren();
-    toggle(m.body, t("auto_fallback"), d.auto_fallback_subscriptions, (v) =>
+    const autoGroup = group();
+    toggle(autoGroup, t("auto_fallback"), d.auto_fallback_subscriptions, (v) =>
       run(async () => {
         await commit((c) => (c.default_channel.auto_fallback_subscriptions = v));
         d.auto_fallback_subscriptions = v;
       }, m.error),
     );
+    m.body.append(autoGroup);
     for (const source of config.subscriptions) {
       const edit = button("grow truncate", source.name, () => editor(source));
+      const isPrimary = source.id === d.active_subscription_id;
+      const primaryBtn = button("button sm", isPrimary ? t("primary") : t("set_primary"), () =>
+        run(async () => {
+          await commit((c) => (c.default_channel.active_subscription_id = source.id));
+          d.active_subscription_id = source.id;
+          redraw();
+        }, m.error),
+      );
+      if (isPrimary) primaryBtn.disabled = true;
       const row = el(
         "div",
         "channel-row",
         edit,
-        button("button", source.id === d.active_subscription_id ? t("primary") : t("set_primary"), () =>
-          run(async () => {
-            await commit((c) => (c.default_channel.active_subscription_id = source.id));
-            d.active_subscription_id = source.id;
-            redraw();
-          }, m.error),
-        ),
+        primaryBtn,
         createIconButton({
           icon: "refresh",
           title: t("refresh"),
+          size: "sm",
+          variant: "ghost",
           onClick: () =>
             run(async () => {
               const updated = await refresh(source.id);
@@ -61,43 +154,19 @@ export function subscriptions({ t, config, commit, refresh, run }) {
         ),
       );
       const q = source.userinfo;
+      const interval = source.update_interval_secs ?? 43200;
       const info = [
         t("priority") + " " + source.priority,
+        formatDuration(t, interval, { zeroLabel: t("manual_only") }),
+        source.last_refresh && t("last_refresh") + " " + new Date(source.last_refresh * 1000).toLocaleString(),
         q && t("quota") + " " + bytes(q.download + q.upload) + " / " + bytes(q.total),
         q?.expire && t("expires") + " " + new Date(q.expire * 1000).toLocaleDateString(),
       ].filter(Boolean);
-      m.body.append(group(row, el("small", "muted", info.join(" · "))));
+      const meta = el("div", "sub-meta muted", ...info.map((text) => el("span", "", text)));
+      m.body.append(group(row, meta));
     }
     m.body.append(button("button", t("add_subscription"), () => editor()));
   };
-  function editor(source) {
-    const id = source?.id ?? uid();
-    const e = modal(t, source ? "edit" : "add_subscription", async () => {
-      const changed = source?.url !== value(url);
-      await commit((c) => {
-        const next = {
-          ...source,
-          id,
-          name: value(name),
-          url: value(url),
-          priority: +priority.value,
-          enabled: enabled(),
-        };
-        if (source) c.subscriptions[c.subscriptions.findIndex((s) => s.id === id)] = next;
-        else c.subscriptions.push(next);
-        c.default_channel.active_subscription_id ??= id;
-      });
-      m.dialog.close();
-      if (changed) await run(() => refresh(id));
-    });
-    const name = field(e.body, t("name"), source?.name);
-    const url = field(e.body, t("subscription_url"), source?.url, "url");
-    url.pattern = "https?://.+";
-    const priority = field(e.body, t("priority"), source?.priority ?? config.subscriptions.length, "number");
-    priority.min = "0";
-    const enabled = toggle(e.body, t("enable"), source?.enabled ?? true);
-    e.show();
-  }
   redraw();
   m.show();
 }
@@ -106,6 +175,7 @@ export function rules({ t, config, commit }) {
   const entries = new Map();
   const m = modal(t, "rules", () =>
     commit((c) => (c.rules = Array.from(entries.values(), (read) => read()))),
+    { wide: true },
   );
   const list = el("div", "stack");
   function add(rule = { id: uid(), enabled: true, match_type: "domain_suffix", target: "default_proxy" }) {
@@ -133,7 +203,7 @@ export function rules({ t, config, commit }) {
     const row = el("div", "channel-row");
     const enabled = toggle(row, t("enable"), rule.enabled);
     row.append(
-      remove(t, rule.pattern ?? t("rules"), () => {
+      remove(t, rule.pattern || t("rules"), () => {
         entries.delete(rule.id);
         card.remove();
       }),
@@ -168,6 +238,24 @@ export function listenerAuth(user, pass, lan, ips, t) {
   };
 }
 
+export function listenerFields(parent, t, ch) {
+  const wrap = el("div", "stack");
+  const lan = toggle(wrap, t("share"), Boolean(ch.allow_lan), (v) => {
+    ips.parentElement.hidden = !v;
+  });
+  const ips = field(wrap, t("allowlist"), ch.allowed_ips?.join(", "), "text", false);
+  ips.placeholder = "192.0.2.0/24, 198.51.100.0/24";
+  ips.parentElement.hidden = !lan();
+  const local = pair();
+  const localUser = field(local, t("account"), ch.auth?.username, "text", false);
+  const localPass = field(local, t("password"), ch.auth?.password, "password", false);
+  wrap.append(local);
+  parent.append(wrap);
+  return {
+    read: () => listenerAuth(value(localUser), localPass.value, lan(), value(ips), t),
+  };
+}
+
 export async function residential({ t, config, commit, transport, status }, existing, focus = false) {
   const ch = existing ?? {
     id: uid(),
@@ -186,6 +274,7 @@ export async function residential({ t, config, commit, transport, status }, exis
   const selected = ch.transit?.selected_subscriptions;
   let regions = selected?.regions ?? [];
   const ids = new Set(selected?.subscription_ids);
+  let listen;
   const m = modal(t, existing ? "edit" : "add_channel", async () => {
     const expected_ip = value(ip) || null;
     if (expected_ip !== (exit.expected_ip ?? null) && !approved()) throw Error(t("approve_ip"));
@@ -213,8 +302,8 @@ export async function residential({ t, config, commit, transport, status }, exis
       port: +port.value,
       transit,
       top_k_candidates: +k.value,
-      ip_check_interval_secs: +interval.value,
-      ...listenerAuth(value(localUser), localPass.value, lan(), value(ips), t),
+      ip_check_interval_secs: interval.getValue(),
+      ...listen.read(),
     };
     await commit((c) => {
       for (const [list, item] of [
@@ -226,12 +315,12 @@ export async function residential({ t, config, commit, transport, status }, exis
         else list[i] = item;
       }
     });
-  });
-  const a = pair(),
-    b = pair(),
-    auth = pair(),
-    limits = pair(),
-    local = pair();
+  }, { wide: true });
+
+  const basic = el("div", "editor-section");
+  const a = pair();
+  const b = pair();
+  const auth = pair();
   const name = field(a, t("name"), ch.name);
   const port = field(a, t("listen_port"), ch.port, "number");
   const proto = select(
@@ -241,17 +330,17 @@ export async function residential({ t, config, commit, transport, status }, exis
     ["socks5", "http", "https", "hysteria2", "ss", "trojan", "vless"].map((p) => [p, p.toUpperCase()]),
   );
   const remote = field(b, t("port"), exit.port, "number");
-  m.body.append(a, b);
-  const server = field(m.body, t("server"), exit.server);
-  const cipher = field(m.body, t("cipher"), exit.params?.cipher ?? "aes-128-gcm");
+  basic.append(a, b);
+  const server = field(basic, t("server"), exit.server);
+  const cipher = field(basic, t("cipher"), exit.params?.cipher ?? "aes-128-gcm");
   proto.onchange = () => {
     cipher.disabled = cipher.parentElement.hidden = proto.value !== "ss";
   };
   proto.onchange();
-  const user = field(auth, t("account") + " / UUID", exit.auth?.username, "text", false);
+  const user = field(auth, t("account"), exit.auth?.username, "text", false);
   const password = field(auth, t("password"), exit.auth?.password, "password", false);
-  m.body.append(auth);
-  const ip = field(m.body, t("expected_ip"), exit.expected_ip, "text", false);
+  basic.append(auth);
+  const ip = field(basic, t("expected_ip"), exit.expected_ip, "text", false);
   const approval = el("div");
   const approved = toggle(approval, t("approve_ip"), false);
   approval.hidden = true;
@@ -259,13 +348,15 @@ export async function residential({ t, config, commit, transport, status }, exis
     approval.hidden = value(ip) === (exit.expected_ip ?? "");
     if (approved()) approval.querySelector("button").click();
   };
-  m.body.append(approval);
-  const policy = select(m.body, t("strategy"), selected ? "selected" : ch.transit, [
+  basic.append(approval);
+
+  const relaySec = el("div", "editor-section");
+  const policy = select(relaySec, t("strategy"), selected ? "selected" : ch.transit, [
     ["direct", t("direct")],
     ["follow_default", t("follow_primary")],
     ["selected", t("fallback")],
   ]);
-  const box = group();
+  const box = el("div", "stack");
   for (const s of config.subscriptions)
     toggle(box, s.name, ids.has(s.id), (v) => (v ? ids.add(s.id) : ids.delete(s.id)));
   const chips = el("div");
@@ -286,16 +377,38 @@ export async function residential({ t, config, commit, transport, status }, exis
   box.append(chips);
   policy.onchange = () => (box.hidden = policy.value !== "selected");
   policy.onchange();
+  const limits = pair();
   const k = field(limits, t("candidates"), ch.top_k_candidates, "number");
   k.max = "16";
-  const interval = field(limits, t("interval"), ch.ip_check_interval_secs, "number");
-  m.body.append(box, limits);
-  const lan = toggle(m.body, t("share"), ch.allow_lan, (v) => (ips.parentElement.hidden = !v));
-  const ips = field(m.body, t("allowlist") + " (CIDR)", ch.allowed_ips?.join(", "), "text", false);
-  ips.parentElement.hidden = !lan();
-  const localUser = field(local, t("channel") + " · " + t("account"), ch.auth?.username, "text", false);
-  const localPass = field(local, t("channel") + " · " + t("password"), ch.auth?.password, "password", false);
-  m.body.append(local, el("small", "muted", t("verification_hint")));
+  const interval = durationField(limits, t, t("interval_short"), ch.ip_check_interval_secs, {
+    presets: DURATION_PRESETS.exitCheck,
+    min: 5,
+    max: 86400,
+  });
+  relaySec.append(box, limits);
+
+  const accessSec = el("div", "editor-section");
+  listen = listenerFields(accessSec, t, ch);
+
+  m.body.append(
+    section(t("basic"), basic),
+    section(
+      t("relay_and_check"),
+      relaySec,
+      Object.assign(
+        el("button", "text-action settings-group-action", t("reset_defaults")),
+        {
+          type: "button",
+          onclick: () => {
+            k.value = "4";
+            interval.setValue(30);
+          },
+        },
+      ),
+    ),
+    section(t("listen_and_access"), accessSec),
+    el("div", "settings-note", t("verification_hint")),
+  );
   m.show();
   if (focus) policy.focus();
 }

@@ -1,31 +1,85 @@
 @import "../kit/layout.css";
 @import "../../../../packages/ui/base.css";
+
+html, body, #app {
+  height: 100%;
+  overflow: hidden;
+}
+#app {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#app > main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#app > .feedback:not(:empty) {
+  flex: none;
+  max-width: none;
+  width: auto;
+  margin: 8px var(--ws-pad) 0;
+}
+
+/* Keep desktop/mobile topbar strictly full-bleed aligned to tauri-kit geometry. */
 .kit-bar.topbar {
-  position: sticky;
-  top: 0;
+  flex: none;
+  position: relative;
+  z-index: 10;
+  height: calc(var(--kit-bar-height) + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) var(--kit-bar-pad, 16px) 0;
+  background: var(--bg);
 }
-.kit-bar .kit-toolbar > button {
-  background: var(--surface);
+.kit-bar.topbar[data-mac] {
+  padding-left: var(--kit-mac-inset);
 }
-.kit-bar .kit-toolbar > button:hover {
-  background: var(--soft);
+html.is-fullscreen .kit-bar.topbar[data-mac] {
+  padding-left: var(--kit-bar-pad, 16px);
 }
-:root[data-header="compact"] .kit-toolbar > button {
-  border-color: transparent;
-  background: transparent;
+.kit-bar.topbar[data-win] {
+  padding: env(safe-area-inset-top) 0 0 20px;
+}
+:root[data-header="compact"] .kit-bar.topbar[data-win] {
+  padding-left: 14px;
 }
 .kit-brand {
   margin-right: auto;
 }
-.kit-toolbar .switch {
-  display: flex;
-  align-items: center;
+.kit-bar .kit-icon-btn .kit-update-ring {
+  width: calc(100% - 4px);
+  height: calc(100% - 4px);
 }
-.kit-toolbar .switch-track {
-  display: block;
+.kit-bar .kit-icon-btn.spinning svg:not(.kit-update-ring) {
+  animation: vobo-spin 0.8s linear infinite;
+}
+.kit-diag-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--kit-dot-ring, var(--kit-soft));
+  background: var(--bad);
+  pointer-events: none;
+}
+:root[data-header="compact"] .kit-diag-dot {
+  top: 3px;
+  right: 3px;
+  width: 5.5px;
+  height: 5.5px;
+}
+
+@media (max-width: 600px) {
+  .kit-bar.topbar[data-win] {
+    padding-left: 14px;
+  }
 }
 @media (max-width: 400px) {
-  .os-windows .kit-bar {
+  .os-windows .kit-bar.topbar {
     padding-left: 10px;
     gap: 4px;
   }
@@ -33,29 +87,6 @@
     gap: 4px;
   }
 }
-.preferences .channel-row {
-  min-height: var(--row-setting);
-  border-bottom: 1px solid var(--line);
-}
-.preferences .select-wrap {
-  width: min(54%, var(--kit-control-w));
-}
-.preferences .dialog-body {
-  gap: 0;
-}
-.preferences h3 {
-  margin: 18px 0 4px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--fs-base);
-}
-.preferences .update {
-  margin: 12px 0 4px;
-  display: grid;
-  gap: 10px;
-}
-
 /* Keep the product name visible at the default 430px width. */
 .topbar .kit-brand strong { display: block; }
 :root[data-header="standard"] {
@@ -67,4 +98,31 @@
 @media (max-width: 399px) {
   :root.os-windows[data-header="standard"] { --kit-win-w: 38px; }
 }
-dialog[open] { animation: none; }
+/* Keep desktop/mobile brand mark aligned to 20px standard / 18px compact without editing kit/. */
+.kit-brand .brand-mark {
+  width: 20px;
+  height: 20px;
+}
+:root[data-header="compact"] .kit-brand .brand-mark {
+  width: 18px;
+  height: 18px;
+}
+.kit-update-btn .upd-glyph-dl,
+.kit-update-btn .upd-glyph-check {
+  position: absolute;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+.kit-update-btn .upd-glyph-dl { opacity: 1; }
+.kit-update-btn .upd-glyph-check { opacity: 0; }
+.kit-update-btn.is-ready .upd-glyph-dl { opacity: 0; }
+.kit-update-btn.is-ready .upd-glyph-check { opacity: 1; }
+.kit-update-btn.is-paused { color: var(--warn); }
+.kit-update-btn.is-paused .kit-update-ring-fill { stroke: var(--warn); }
+.kit-update-btn.is-indeterminate .kit-update-ring,
+.kit-update-btn.is-installing .kit-update-ring {
+  animation: vobo-ring-spin 1.1s linear infinite;
+}
+@keyframes vobo-ring-spin {
+  from { transform: rotate(-90deg); }
+  to { transform: rotate(270deg); }
+}

@@ -1,8 +1,11 @@
 [package]
-name = "zelu-proto"
+name = "vobo-proto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 serde.workspace = true

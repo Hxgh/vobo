@@ -48,10 +48,16 @@ dist/
 **/mobile/android/.tauri/
 **/mobile/android/build/
 
-# Android
+# Prebuilt kernels from default fetch-mihomo output
+/mihomo
+/mihomo.exe
+
+# Certificates / Android
+*.pfx
+*.der
+**/local.properties
 **/gen/android/.gradle/
 **/gen/android/build/
-**/gen/android/local.properties
 **/jniLibs/**/libmihomo.so
 *.apk
 *.aab

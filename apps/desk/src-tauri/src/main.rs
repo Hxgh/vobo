@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 fn main() {
     #[cfg(desktop)]
-    zelu_desk::run();
+    vobo_desk::run();
 }

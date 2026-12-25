@@ -20,10 +20,10 @@ use tauri::{
     menu::{CheckMenuItem, MenuBuilder},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use zelu_core::{ZeluCore, compiler::Topology, engine::SubprocessEngine, store::Store};
-use zelu_proto::{CoreCommand, CoreConfig, CoreReply, CoreStatus, RunState};
+use vobo_core::{VoboCore, compiler::Topology, engine::SubprocessEngine, store::Store};
+use vobo_proto::{CoreCommand, CoreConfig, CoreReply, CoreStatus, RunState};
 
-pub const ID: &str = "io.zelu.client";
+pub const ID: &str = "io.vobo.client";
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -40,7 +40,7 @@ impl Default for Preferences {
             tray: true,
             autostart: false,
             header: "standard".into(),
-            language: "zh-CN".into(),
+            language: "auto".into(),
             theme: "system".into(),
             scale: "md".into(),
         }
@@ -50,14 +50,25 @@ pub struct Desk {
     pub shell: Arc<ShellState>,
     pub store: Store,
     pub prefs: Mutex<Preferences>,
+    pub prefs_lock: Arc<AsyncMutex<()>>,
+    pub locale: Mutex<String>,
     pub updater: ManagerState,
-    pub core: Arc<AsyncMutex<ZeluCore<SubprocessEngine>>>,
+    pub core: Arc<AsyncMutex<VoboCore<SubprocessEngine>>>,
     pub config: watch::Receiver<CoreConfig>,
     pub status: watch::Receiver<CoreStatus>,
     pub display: watch::Receiver<serde_json::Value>,
     pub closing: AtomicBool,
 }
 impl Desk {
+    fn effective_locale(&self) -> String {
+        let language = self.prefs.lock().unwrap().language.clone();
+        if language == "auto" {
+            self.locale.lock().unwrap().clone()
+        } else {
+            language
+        }
+    }
+
     pub fn preferences(&self) -> Preferences {
         self.prefs.lock().unwrap().clone()
     }
@@ -66,9 +77,26 @@ impl Desk {
         if self.closing.load(Ordering::Acquire) {
             return Err("Closing".into());
         }
+        let start_if_stopped = matches!(
+            &command,
+            CoreCommand::Apply(c)
+                if c.default_channel.enabled
+                    || c.residential_channels.iter().any(|r| r.enabled)
+        );
         match core.execute(command).await.map_err(|e| e.to_string())? {
             CoreReply::Error(e) => Err(e),
-            reply => Ok(reply),
+            reply => {
+                if start_if_stopped
+                    && core.status().state == RunState::Stopped
+                    && let CoreReply::Error(e) = core
+                        .execute(CoreCommand::Start)
+                        .await
+                        .map_err(|e| e.to_string())?
+                {
+                    return Err(e);
+                }
+                Ok(reply)
+            }
         }
     }
 }
@@ -76,38 +104,36 @@ impl Desk {
 fn sidecar() -> std::io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(format!("mihomo{}", std::env::consts::EXE_SUFFIX)))
 }
-fn icon(status: &CoreStatus) -> tauri::Result<Image<'static>> {
-    let ch = &status.default_channel;
-    let active = Image::from_bytes(include_bytes!("../icons/tray-active.png"))?;
-    if ch.running && !ch.locked {
-        return Ok(active);
+fn icon(status: &CoreStatus) -> Image<'static> {
+    crate::tray_icon::render(crate::tray_icon::state(status))
+}
+
+fn set_tray_icon(app: &AppHandle, visual: crate::tray_icon::TrayState) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_icon_with_as_template(
+            Some(crate::tray_icon::render(visual)),
+            cfg!(target_os = "macos"),
+        );
     }
-    if ch.running || status.state == RunState::Starting {
-        let mut rgba = active.rgba().to_vec();
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel[3] = ((pixel[3] as u16) * 7 / 10) as u8;
-        }
-        return Ok(Image::new_owned(rgba, active.width(), active.height()));
-    }
-    Image::from_bytes(include_bytes!("../icons/tray-idle.png"))
 }
 
 pub fn tray(app: &AppHandle, p: &Preferences, enabled: bool, proxy: bool) -> tauri::Result<()> {
     let state = app.state::<Desk>();
-    let (show, quit, tip, default, system) = if p.language == "en" {
+    let (show, quit, tip, default, system) = if state.effective_locale() == "en" {
         (
             "Show window",
             "Quit",
-            "Zelu",
+            "Vobo",
             "Default proxy",
             "System proxy",
         )
     } else {
-        ("显示窗口", "退出", "择流", "默认代理", "系统代理")
+        ("显示窗口", "退出", "伏波", "默认代理", "系统代理")
     };
+    let status = state.status.borrow().clone();
     state.shell.setup_tray(
         app,
-        icon(&state.status.borrow())?,
+        icon(&status),
         p.tray,
         Some(show),
         Some(quit),
@@ -125,6 +151,7 @@ pub fn tray(app: &AppHandle, p: &Preferences, enabled: bool, proxy: bool) -> tau
             .build()?;
         tray.set_menu(Some(menu))?;
         tray.set_tooltip(Some(tip))?;
+        let _ = tray.set_icon_with_as_template(Some(icon(&status)), cfg!(target_os = "macos"));
     }
     Ok(())
 }
@@ -142,32 +169,48 @@ fn setup(
     let dir = app.path().app_data_dir()?;
     let store = Store::encrypted(&dir, crate::vault::key(&app.config().identifier)?)?;
     let mut prefs: Preferences = store.load("preferences.json")?;
-    #[cfg(target_os = "macos")]
+    let current_exe = std::env::current_exe().ok();
+    if current_exe
+        .as_deref()
+        .is_some_and(lifecycle::is_valid_installed_exe)
     {
-        prefs.autostart = crate::kit::macos::launch_agent_enabled(ID);
-    }
-    #[cfg(windows)]
-    {
-        prefs.autostart = crate::kit::windows::run_key_enabled("Zelu");
+        #[cfg(target_os = "macos")]
+        {
+            prefs.autostart = crate::kit::macos::reconcile_launch_agent(
+                ID,
+                prefs.autostart,
+                current_exe.as_deref(),
+                &["--autostart"],
+            );
+        }
+        #[cfg(windows)]
+        {
+            prefs.autostart = crate::kit::windows::reconcile_run_key(
+                "Vobo",
+                prefs.autostart,
+                current_exe.as_deref(),
+                &["--autostart"],
+            );
+        }
     }
     let shell = ShellState::new(
         DesktopConfig {
             window_label: "main",
-            toolbar_id: "io.zelu.toolbar",
+            toolbar_id: "io.vobo.toolbar",
             tray_id: "main",
-            default_size: (430, 740),
-            min_size: (360, 540),
+            default_size: (860, 620),
+            min_size: (390, 540),
             max_size: (7680, 4320),
             tray_show_label: "显示窗口",
             tray_quit_label: "退出",
-            tooltip: "择流",
+            tooltip: "伏波",
             separate_core: false,
         },
         prefs.tray,
         dir.join("window.json"),
     );
     shell.with_compact_header(prefs.header == "compact");
-    let mut core = ZeluCore::new(
+    let mut core = VoboCore::new(
         store.clone(),
         SubprocessEngine::new(sidecar()?, dir.join("channels")),
         Topology::MultiProcess,
@@ -177,26 +220,38 @@ fn setup(
     let d = core.config().default_channel.clone();
     let resume = d.enabled || core.config().residential_channels.iter().any(|c| c.enabled);
     let mut rx = core.subscribe();
-    let (display_tx, display) = watch::channel(serde_json::to_value(core.status())?);
+    let (display_tx, display) = watch::channel(core.display_status());
     let core = Arc::new(AsyncMutex::new(core));
     if let Ok(path) = update::updates_dir(app) {
         update::cleanup_updates_dir(&path, env!("CARGO_PKG_VERSION"));
     }
+    let lang = ["LC_ALL", "LANG"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let locale = if lang.to_ascii_lowercase().starts_with("en") {
+        "en"
+    } else {
+        "zh-CN"
+    };
     app.manage(Desk {
         shell: shell.clone(),
         store,
         prefs: Mutex::new(prefs.clone()),
+        prefs_lock: Arc::new(AsyncMutex::new(())),
+        locale: Mutex::new(locale.into()),
         core: core.clone(),
         config: configs.clone(),
         status: rx.clone(),
         display,
         closing: AtomicBool::new(false),
         updater: ManagerState::new(UpdateConfig {
-            repo: "Hxgh/zelu",
-            bundle_name: "Zelu.app",
+            repo: "Hxgh/vobo",
+            bundle_name: "Vobo.app",
             bundle_id: Some(ID),
             expected_team_id: None,
-            user_agent: concat!("zelu/", env!("CARGO_PKG_VERSION")),
+            user_agent: concat!("vobo/", env!("CARGO_PKG_VERSION")),
         }),
     });
     tray(app, &prefs, d.enabled, d.take_system_proxy)?;
@@ -245,44 +300,49 @@ fn setup(
         if resume && let Err(e) = handle.state::<Desk>().execute(CoreCommand::Start).await {
             report(&handle, e);
         }
-        let _schedule = ZeluCore::schedule(&core);
+        let _schedule = VoboCore::schedule(&core);
         let mut last = None;
+        let mut last_visual = None;
+        let mut anim: Option<tauri::async_runtime::JoinHandle<()>> = None;
         while rx.changed().await.is_ok() {
             let status = rx.borrow_and_update().clone();
-            if last.as_ref() == Some(&status) {
-                continue;
+            let visual = crate::tray_icon::state(&status);
+            let starting = matches!(visual, crate::tray_icon::TrayState::Starting { .. });
+            if starting {
+                if anim.is_none() && !crate::tray_icon::reduce_motion() {
+                    let tick_handle = handle.clone();
+                    anim = Some(tauri::async_runtime::spawn(async move {
+                        let mut step = 0u8;
+                        let mut interval = tokio::time::interval(std::time::Duration::from_millis(300));
+                        loop {
+                            interval.tick().await;
+                            set_tray_icon(&tick_handle, crate::tray_icon::TrayState::Starting { step });
+                            step = step.wrapping_add(1);
+                        }
+                    }));
+                } else if anim.is_none() && last_visual != Some(visual) {
+                    set_tray_icon(&handle, visual);
+                }
+            } else {
+                if let Some(task) = anim.take() {
+                    task.abort();
+                }
+                if last_visual != Some(visual) {
+                    set_tray_icon(&handle, visual);
+                }
             }
+            last_visual = Some(visual);
             // Expose labels, never raw node parameters (which may include credentials).
-            let mut view = serde_json::json!(status);
-            {
-                let guard = core.lock().await;
-                let nodes = guard.nodes();
-                let label = |ch: &mut serde_json::Value| {
-                    if let Some(node) = nodes
-                        .iter()
-                        .find(|n| ch["current_node"].as_str() == Some(&n.id))
-                    {
-                        ch["current_node"] = serde_json::json!(node.name);
-                        ch["region_name"] = serde_json::json!(node.region_name);
-                    }
-                };
-                label(&mut view["default_channel"]);
-                if let Some(rows) = view["residential_channels"].as_array_mut() {
-                    for row in rows {
-                        label(row);
-                    }
-                }
-                if let Some(ms) = status.default_channel.latency_ms {
-                    view["default_channel"]["tier"] =
-                        serde_json::json!(zelu_core::selector::tier(ms, &guard.config().policy));
-                }
+            let view = core.lock().await.display_status();
+            if last.as_ref() == Some(&view) {
+                continue;
             }
             display_tx.send_replace(view.clone());
             let _ = handle.emit_to("main", "core-status", &view);
-            if let (Some(tray), Ok(img)) = (handle.tray_by_id("main"), icon(&status)) {
-                let _ = tray.set_icon_with_as_template(Some(img), cfg!(target_os = "macos"));
-            }
-            last = Some(status);
+            last = Some(view);
+        }
+        if let Some(task) = anim.take() {
+            task.abort();
         }
     });
     Ok(())
@@ -314,7 +374,26 @@ fn menu(app: &AppHandle, event: tauri::menu::MenuEvent) {
         } else {
             d.enabled = !d.enabled;
         }
-        let result = core.execute(CoreCommand::Apply(Box::new(config))).await;
+        let start_if_stopped = config.default_channel.enabled
+            || config.residential_channels.iter().any(|r| r.enabled);
+        let result: Result<CoreReply, String> = match core
+            .execute(CoreCommand::Apply(Box::new(config)))
+            .await
+            .map_err(|e| e.to_string())
+        {
+            Ok(CoreReply::Error(e)) => Err(e),
+            Ok(_) if start_if_stopped && core.status().state == RunState::Stopped => {
+                match core
+                    .execute(CoreCommand::Start)
+                    .await
+                    .map_err(|e| e.to_string())
+                {
+                    Ok(CoreReply::Error(e)) => Err(e),
+                    other => other,
+                }
+            }
+            other => other,
+        };
         drop(core);
         if let Err(e) = result {
             report(&app, e.to_string());
@@ -328,7 +407,7 @@ pub fn run() {
         .expect("app data")
         .join(&context.config().identifier);
     let Some(instance) =
-        lifecycle::SingleInstance::acquire(&dir.join("instance.port"), "zelu-focus-v1")
+        lifecycle::SingleInstance::acquire(&dir.join("instance.port"), "vobo-focus-v1")
     else {
         return;
     };
@@ -340,24 +419,30 @@ pub fn run() {
             commands::get_status,
             commands::get_preferences,
             commands::save_preferences,
+            commands::set_locale,
             commands::suggest_port,
+            commands::get_window_size,
+            commands::reset_window,
+            commands::autostart_supported,
+            commands::open_url,
             commands::sync_snap_button,
             commands::update_state,
             commands::check_update,
             commands::download_update,
             commands::pause_update,
             commands::cancel_update,
-            commands::install_update
+            commands::install_update,
+            commands::decode_qr
         ])
         .build(context)
-        .expect("build Zelu")
+        .expect("build Vobo")
         .run(|app, event| {
             if let Some(state) = app.try_state::<Desk>() {
                 state.shell.handle_run_event(app, &event);
                 if matches!(event, RunEvent::Exit) {
                     state.closing.store(true, Ordering::Release);
                     if let Err(e) = state.core.blocking_lock().stop() {
-                        eprintln!("Zelu shutdown: {e}");
+                        eprintln!("Vobo shutdown: {e}");
                     }
                 }
             }

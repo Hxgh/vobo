@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 use uuid::Uuid;
-use zelu_proto::*;
+use vobo_proto::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Topology {
     MultiProcess,
@@ -124,7 +124,7 @@ impl Compiler {
         let secret = self.token(&format!("controller:{id}"));
         let tag = &self.token(&format!("path:{id}"))[..12];
         let (key, endpoint) = if cfg!(windows) {
-            ("external-controller-pipe", format!(r"\\.\pipe\zelu-{tag}"))
+            ("external-controller-pipe", format!(r"\\.\pipe\vobo-{tag}"))
         } else {
             let path = std::path::absolute(self.root.join(format!("{tag}.sock")))?;
             let path = path
@@ -207,6 +207,10 @@ impl Compiler {
         let mut ids = BTreeSet::new();
         for ch in &c.residential_channels {
             ensure!(
+                ch.android_app_packages.is_empty(),
+                "per-app routing is not supported yet"
+            );
+            ensure!(
                 !ch.id.is_empty()
                     && ch.id != "default"
                     && ch
@@ -229,7 +233,33 @@ impl Compiler {
                 "invalid probe policy"
             );
         }
-        ensure!(c.policy.latency_thresholds_ms.is_sorted(), "unsorted tiers");
+        ensure!(
+            !c.policy.latency_thresholds_ms.is_empty(),
+            "latency tiers must not be empty"
+        );
+        ensure!(
+            c.policy
+                .latency_thresholds_ms
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "latency tiers must be strictly increasing"
+        );
+        ensure!(
+            c.policy.sample_interval_secs >= 10 && c.policy.sample_interval_secs <= 3600,
+            "invalid sample interval"
+        );
+        ensure!(
+            c.policy.degrade_confirm_count >= 1,
+            "invalid degrade confirmation count"
+        );
+        ensure!(
+            c.policy.circuit_breaker_base_secs >= 10,
+            "invalid circuit breaker base"
+        );
+        ensure!(
+            c.policy.max_multiplier.is_finite() && c.policy.max_multiplier > 0.0,
+            "invalid max multiplier"
+        );
         let mut main = Parts {
             rules: rules::table(c, single, d.enabled && self.rule_dir.is_some())?,
             ..Default::default()
@@ -260,9 +290,10 @@ impl Compiler {
             .into_iter()
             .map(|n| (&n.id, n))
             .collect();
+        // Keep the executable group region-agnostic; Rust enforces selected_regions and StrictLock.
         main.groups.push(group(
             "default",
-            pool(c, nodes, None, true).iter().map(|n| n.id.clone()),
+            pool(c, nodes, None, false).iter().map(|n| n.id.clone()),
         ));
         for ch in c.residential_channels.iter().filter(|ch| ch.enabled) {
             let exit = c

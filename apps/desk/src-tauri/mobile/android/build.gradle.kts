@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "io.zelu.bridge"
+    namespace = "io.vobo.bridge"
     compileSdk = 37
     defaultConfig {
         minSdk = 33

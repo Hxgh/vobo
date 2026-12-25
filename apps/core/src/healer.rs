@@ -1,7 +1,7 @@
 use crate::{compiler::ChannelUnit, engine::EngineAdapter};
 use anyhow::{Result, bail};
 use std::{collections::BTreeSet, time::Duration};
-use zelu_proto::*;
+use vobo_proto::*;
 pub fn diagnose(errors: impl IntoIterator<Item = DiagnosticLayer>) -> Option<DiagnosticIssue> {
     use DiagnosticLayer::*;
     let layer = errors.into_iter().min()?;

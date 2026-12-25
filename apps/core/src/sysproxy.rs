@@ -265,7 +265,13 @@ impl<S: SystemSettings> Guard<S> {
     }
     pub fn enable(&mut self, port: u16) -> Result<()> {
         if self.port() == Some(port) {
-            return Ok(());
+            if let Some(b) = &self.backup {
+                let current = self.settings.read(Some(&b.original.service))?;
+                if current.owns(port) {
+                    return Ok(());
+                }
+            }
+            self.backup = None;
         }
         self.restore()?;
         let original = self.settings.read(None)?;
@@ -285,7 +291,10 @@ impl<S: SystemSettings> Guard<S> {
     }
     pub fn restore(&mut self) -> Result<()> {
         if let Some(b) = &self.backup {
-            self.settings.write(&b.original)?;
+            let current = self.settings.read(Some(&b.original.service))?;
+            if current.owns(b.port) {
+                self.settings.write(&b.original)?;
+            }
             self.store.save(SYSTEM, &())?;
             self.backup = None;
         }

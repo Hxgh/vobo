@@ -5,9 +5,9 @@ use tauri::{
 };
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::new("zelu")
+    Builder::new("vobo")
         .setup(|app, api| {
-            let plugin = api.register_android_plugin("io.zelu.bridge", "ZeluPlugin")?;
+            let plugin = api.register_android_plugin("io.vobo.bridge", "VoboPlugin")?;
             app.manage(plugin);
             Ok(())
         })

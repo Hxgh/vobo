@@ -11,24 +11,23 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use tauri::{AppHandle, Emitter};
-use zelu_core::{
-    ZeluCore,
+use vobo_core::{
+    VoboCore,
     compiler::{ChannelUnit, Topology},
     engine::EngineAdapter,
     store::Store,
 };
-use zelu_proto::{CoreCommand, CoreReply};
+use vobo_proto::{CoreCommand, CoreReply};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
 #[tauri::command]
 async fn core_command(app: AppHandle, command: CoreCommand) -> Result<Value, String> {
-    if matches!(command, CoreCommand::Start | CoreCommand::Stop) {
-        return Err("Unsupported operation".into());
-    }
-    let launch = matches!(&command, CoreCommand::Apply(c)
+    // Start needs the VPN permission and foreground service; Stop only talks to it.
+    let launch = matches!(&command, CoreCommand::Start)
+        || matches!(&command, CoreCommand::Apply(c)
         if c.default_channel.enabled || c.residential_channels.iter().any(|r| r.enabled));
-    tauri_plugin_zelu::request(&app, json!({"command":command}), launch).await
+    tauri_plugin_vobo::request(&app, json!({"command":command}), launch).await
 }
 #[tauri::command]
 async fn get_status(app: AppHandle) -> Result<Value, String> {
@@ -41,20 +40,24 @@ async fn get_status(app: AppHandle) -> Result<Value, String> {
 }
 #[tauri::command]
 async fn suggest_port(app: AppHandle) -> Result<u16, String> {
-    let reply = tauri_plugin_zelu::request(&app, json!({"suggest":true}), false).await?;
+    let reply = tauri_plugin_vobo::request(&app, json!({"suggest":true}), false).await?;
     reply["port"]
         .as_u64()
         .map(|p| p as u16)
         .ok_or_else(|| "No available port".into())
 }
 #[tauri::command]
+fn decode_qr(width: u32, height: u32, luma: Vec<u8>) -> Result<String, String> {
+    crate::qr::decode_luma(width, height, &luma)
+}
+#[tauri::command]
 async fn move_to_back(app: AppHandle) -> Result<(), String> {
-    tauri_plugin_zelu::background(&app).await
+    tauri_plugin_vobo::background(&app).await
 }
 #[tauri::mobile_entry_point]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_zelu::init())
+        .plugin(tauri_plugin_vobo::init())
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             Ok(())
@@ -63,6 +66,7 @@ pub fn run() {
             core_command,
             get_status,
             suggest_port,
+            decode_qr,
             move_to_back
         ])
         .run(tauri::generate_context!())
@@ -70,7 +74,7 @@ pub fn run() {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_io_zelu_bridge_ZeluPlugin_nativeEvent(
+extern "system" fn Java_io_vobo_bridge_VoboPlugin_nativeEvent(
     mut env: JNIEnv,
     _: JObject,
     body: JString,
@@ -143,15 +147,15 @@ impl Api {
         unsafe {
             let lib = libloading::Library::new("libmihomo.so")?;
             let hook = lib
-                .get::<unsafe extern "C" fn(extern "C" fn(i32) -> i32)>(b"ZeluSetSocketProtect")?;
+                .get::<unsafe extern "C" fn(extern "C" fn(i32) -> i32)>(b"VoboSetSocketProtect")?;
             hook(protect);
             let api = Api {
-                home: *lib.get(b"ZeluSetHomeDir")?,
-                validate: *lib.get(b"ZeluValidate")?,
-                start: *lib.get(b"ZeluStart")?,
-                reload: *lib.get(b"ZeluReload")?,
-                stop: *lib.get(b"ZeluStop")?,
-                free: *lib.get(b"ZeluFreeString")?,
+                home: *lib.get(b"VoboSetHomeDir")?,
+                validate: *lib.get(b"VoboValidate")?,
+                start: *lib.get(b"VoboStart")?,
+                reload: *lib.get(b"VoboReload")?,
+                stop: *lib.get(b"VoboStop")?,
+                free: *lib.get(b"VoboFreeString")?,
                 _library: lib,
             };
             Ok(API.get_or_init(|| api))
@@ -211,33 +215,9 @@ impl EngineAdapter for AndroidEngine {
     }
 }
 
-fn display(core: &ZeluCore<AndroidEngine>) -> Value {
-    let status = core.status();
-    let mut view = json!(status);
-    let label = |channel: &mut Value| {
-        if let Some(node) = core
-            .nodes()
-            .iter()
-            .find(|n| channel["current_node"].as_str() == Some(&n.id))
-        {
-            channel["current_node"] = json!(node.name);
-            channel["region_name"] = json!(node.region_name);
-        }
-    };
-    label(&mut view["default_channel"]);
-    if let Some(rows) = view["residential_channels"].as_array_mut() {
-        rows.iter_mut().for_each(label);
-    }
-    if let Some(ms) = status.default_channel.latency_ms {
-        view["default_channel"]["tier"] =
-            json!(zelu_core::selector::tier(ms, &core.config().policy));
-    }
-    view
-}
-
 struct Host {
     rt: tokio::runtime::Runtime,
-    core: Arc<tokio::sync::Mutex<ZeluCore<AndroidEngine>>>,
+    core: Arc<tokio::sync::Mutex<VoboCore<AndroidEngine>>>,
 }
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 impl Host {
@@ -252,7 +232,7 @@ impl Host {
         let api = Api::load()?;
         let home = CString::new(path.as_str())?;
         api.check(unsafe { (api.home)(home.as_ptr()) })?;
-        let mut core = ZeluCore::new_with_runtime(
+        let mut core = VoboCore::new_with_runtime(
             store,
             AndroidEngine {
                 api,
@@ -272,7 +252,7 @@ impl Host {
         let core = Arc::new(tokio::sync::Mutex::new(core));
         let rt = tokio::runtime::Runtime::new()?;
         let _guard = rt.enter();
-        ZeluCore::schedule(&core);
+        VoboCore::schedule(&core);
         let watched = Arc::downgrade(&core);
         rt.spawn(async move {
             let mut last = None;
@@ -281,7 +261,7 @@ impl Host {
                     Ok(()) = status.changed() => {
                         let Some(core) = watched.upgrade() else { break };
                         let guard = core.lock().await;
-                        let view = display(&guard);
+                        let view = guard.display_status();
                         if last.as_ref() == Some(&view) { continue; }
                         last = Some(view.clone());
                         json!({"status":view})
@@ -340,13 +320,28 @@ impl Host {
                 return Ok(view);
             }
             if matches!(command, CoreCommand::Status) {
-                return Ok(json!({"status":display(&core)}));
+                return Ok(json!({"status":core.display_status()}));
             }
             if let CoreCommand::Apply(c) = &mut command {
                 c.default_channel.take_system_proxy = false;
             }
-            let resume = matches!(command, CoreCommand::Start);
+            let start_if_stopped = matches!(
+                &command,
+                CoreCommand::Apply(c)
+                    if c.default_channel.enabled
+                        || c.residential_channels.iter().any(|r| r.enabled)
+            );
+            let mut resume = matches!(command, CoreCommand::Start);
             let reply = core.execute(command).await?;
+            if start_if_stopped
+                && !matches!(reply, CoreReply::Error(_))
+                && core.status().state == vobo_proto::RunState::Stopped
+            {
+                if let CoreReply::Error(e) = core.execute(CoreCommand::Start).await? {
+                    anyhow::bail!(e);
+                }
+                resume = true;
+            }
             if resume {
                 service()?.send(json!({"config":core.config()}))?;
             }
@@ -356,7 +351,7 @@ impl Host {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_io_zelu_bridge_ZeluVpn_nativeInit(
+extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeInit(
     mut env: JNIEnv,
     object: JObject,
     path: JString,
@@ -367,7 +362,7 @@ extern "system" fn Java_io_zelu_bridge_ZeluVpn_nativeInit(
     host.is_some().into()
 }
 #[unsafe(no_mangle)]
-extern "system" fn Java_io_zelu_bridge_ZeluVpn_nativeRequest(
+extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeRequest(
     mut env: JNIEnv,
     _: JObject,
     body: JString,
@@ -385,7 +380,7 @@ extern "system" fn Java_io_zelu_bridge_ZeluVpn_nativeRequest(
         .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 #[unsafe(no_mangle)]
-extern "system" fn Java_io_zelu_bridge_ZeluVpn_nativeDrop(_: JNIEnv, _: JObject) {
+extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeDrop(_: JNIEnv, _: JObject) {
     if let Some(host) = HOST.lock().unwrap().take() {
         let _ = host.core.blocking_lock().stop();
         host.rt.shutdown_background();

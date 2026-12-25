@@ -2,13 +2,14 @@ use crate::{
     desktop::{Desk, Preferences, sync_menu},
     kit::{
         lifecycle,
+        shell::WindowSizeSnapshot,
         update::{self, UpdateState},
         windows,
     },
 };
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State};
-use zelu_proto::{CoreCommand, CoreReply};
+use vobo_proto::{CoreCommand, CoreReply, RunState};
 
 #[tauri::command]
 pub fn get_status(state: State<'_, Desk>) -> serde_json::Value {
@@ -23,10 +24,7 @@ pub async fn core_command(
     if matches!(command, CoreCommand::GetConfig) {
         return Ok(CoreReply::Config(Box::new(state.config.borrow().clone())));
     }
-    if matches!(
-        command,
-        CoreCommand::Start | CoreCommand::Stop | CoreCommand::Status
-    ) {
+    if matches!(command, CoreCommand::Status) {
         return Err("Unsupported operation".into());
     }
     state.execute(command).await
@@ -42,11 +40,15 @@ pub async fn save_preferences(
     state: State<'_, Desk>,
     mut prefs: Preferences,
 ) -> Result<Preferences, String> {
+    let _guard = state.prefs_lock.lock().await;
+    if state.closing.load(Ordering::Acquire) {
+        return Err("Closing".into());
+    }
     let old = state.preferences();
     if old.autostart != prefs.autostart {
         let path = std::env::current_exe().map_err(|e| e.to_string())?;
         if !lifecycle::is_valid_installed_exe(&path) {
-            return Err("Install Zelu before enabling launch at login".into());
+            return Err("Install Vobo before enabling launch at login".into());
         }
         #[cfg(target_os = "macos")]
         {
@@ -60,7 +62,7 @@ pub async fn save_preferences(
         #[cfg(windows)]
         {
             prefs.autostart =
-                windows::set_run_key("Zelu", &path, &["--autostart"], prefs.autostart)?;
+                windows::set_run_key("Vobo", &path, &["--autostart"], prefs.autostart)?;
         }
     }
     state
@@ -78,6 +80,18 @@ pub async fn save_preferences(
         sync_menu(&app)?;
     }
     Ok(prefs)
+}
+#[tauri::command]
+pub fn set_locale(app: AppHandle, state: State<'_, Desk>, locale: String) -> Result<(), String> {
+    if !matches!(locale.as_str(), "zh-CN" | "en") {
+        return Err("Invalid locale".into());
+    }
+    *state.locale.lock().unwrap() = locale;
+    sync_menu(&app)
+}
+#[tauri::command]
+pub fn decode_qr(width: u32, height: u32, luma: Vec<u8>) -> Result<String, String> {
+    crate::qr::decode_luma(width, height, &luma)
 }
 fn available(used: &[u16], free: impl Fn(u16) -> bool) -> Option<u16> {
     (7898..=u16::MAX).find(|p| !used.contains(p) && free(*p))
@@ -136,6 +150,7 @@ pub async fn install_update(app: AppHandle, state: State<'_, Desk>) -> Result<Up
         return Err("Closing".into());
     }
     let mut core = state.core.lock().await;
+    let was_running = core.status().state != RunState::Stopped;
     if let Err(e) = core.stop() {
         state.closing.store(false, Ordering::Release);
         return Err(e.to_string());
@@ -144,9 +159,44 @@ pub async fn install_update(app: AppHandle, state: State<'_, Desk>) -> Result<Up
     let result = update::install_update(&app, &state.updater).await;
     if result.is_err() {
         state.closing.store(false, Ordering::Release);
-        state.execute(CoreCommand::Start).await?;
+        if was_running {
+            state.execute(CoreCommand::Start).await?;
+        }
     }
     result
+}
+#[tauri::command]
+pub fn get_window_size(state: State<'_, Desk>) -> WindowSizeSnapshot {
+    state.shell.current_size()
+}
+#[tauri::command]
+pub fn reset_window(app: AppHandle, state: State<'_, Desk>) -> Result<WindowSizeSnapshot, String> {
+    state.shell.reset_window_size(&app).map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub fn autostart_supported() -> bool {
+    std::env::current_exe()
+        .ok()
+        .as_deref()
+        .is_some_and(lifecycle::is_valid_installed_exe)
+}
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/Hxgh/vobo") {
+        return Err("Unsupported URL".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::kit::macos::open_url(&url)
+    }
+    #[cfg(windows)]
+    {
+        windows::open_url(&url)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Err("Unsupported platform".into())
+    }
 }
 #[test]
 fn skip_configured_and_occupied() {

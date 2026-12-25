@@ -18,10 +18,13 @@ mod commands;
 #[cfg(desktop)]
 mod desktop;
 #[cfg(desktop)]
+mod tray_icon;
+#[cfg(desktop)]
 pub use desktop::run;
 
 #[cfg(desktop)]
 mod vault;
+mod qr;
 
 #[cfg(target_os = "android")]
 mod android;

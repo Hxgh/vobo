@@ -1,3 +1,0 @@
-{$ZELU_DOMAIN} {
-    reverse_proxy zelu:8080
-}

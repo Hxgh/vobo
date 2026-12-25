@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application>
         <service
-            android:name="io.zelu.bridge.ZeluVpn"
+            android:name="io.vobo.bridge.VoboVpn"
             android:exported="false"
             android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE"
@@ -15,10 +15,10 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-controlled VPN tunnel and routing" />
         </service>
         <service
-            android:name="io.zelu.bridge.ZeluTile"
+            android:name="io.vobo.bridge.VoboTile"
             android:exported="true"
-            android:icon="@drawable/zelu_tile"
-            android:label="@string/zelu_tile_label"
+            android:icon="@drawable/vobo_tile"
+            android:label="@string/vobo_tile_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             android:process=":core">
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>

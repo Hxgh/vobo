@@ -6,7 +6,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-use zelu_proto::*;
+use vobo_proto::*;
 pub fn data(id: &str) -> String {
     format!("data-{id}")
 }
@@ -205,11 +205,22 @@ pub(crate) fn baseline(store: &Store, src: &Path) -> Result<PathBuf> {
     }
     Ok(std::path::absolute(dir)?)
 }
-pub(crate) async fn download(root: &Path, proxy: Option<&str>) -> Result<tempfile::TempDir> {
+pub(crate) async fn download(
+    root: &Path,
+    proxy: Option<&str>,
+    proxy_first: bool,
+) -> Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new()
         .prefix("candidate-")
         .tempdir_in(root)?;
-    for route in proxy.into_iter().map(Some).chain([None]) {
+    let mut routes = vec![None];
+    if proxy.is_some() {
+        routes.push(proxy);
+    }
+    if proxy_first {
+        routes.reverse();
+    }
+    for route in routes {
         let mut client = crate::client()
             .https_only(true)
             .timeout(std::time::Duration::from_secs(60));
@@ -218,11 +229,27 @@ pub(crate) async fn download(root: &Path, proxy: Option<&str>) -> Result<tempfil
         }
         let client = client.build()?;
         let result: Result<()> = async {
+            let sha_response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client
+                    .get("https://api.github.com/repos/MetaCubeX/meta-rules-dat/commits/meta")
+                    .header(reqwest::header::ACCEPT, "application/vnd.github.sha")
+                    .header(reqwest::header::USER_AGENT, "vobo")
+                    .send(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+            let sha = match sha_response {
+                Some(r) if r.status().is_success() => r.text().await.ok().map(|s| s.trim().to_owned()),
+                _ => None,
+            }
+            .filter(|s| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
             for name in SETS {
                 let path = name.replacen('-', "/", 1);
-                let base = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo";
+                let base = sha.as_deref().unwrap_or("meta");
                 let mut r = client
-                    .get(format!("{base}/{path}.mrs"))
+                    .get(format!("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/{base}/geo/{path}.mrs"))
                     .send()
                     .await?
                     .error_for_status()?;

@@ -6,7 +6,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
-use zelu_proto::*;
+use vobo_proto::*;
 #[derive(Clone)]
 pub enum Endpoint {
     Local(String),

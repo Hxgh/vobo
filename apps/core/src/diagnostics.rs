@@ -1,7 +1,7 @@
 use crate::{now, store::redact};
 use anyhow::Result;
 use std::{collections::VecDeque, fs, io::Write, path::PathBuf};
-use zelu_proto::*;
+use vobo_proto::*;
 const LIMIT: u64 = 10 * 1024 * 1024;
 #[derive(Default)]
 pub struct Diagnostics {

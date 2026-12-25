@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{net::IpAddr, sync::Mutex, time::Duration};
-use zelu_core::{
-    ZeluCore, compiler::*, engine::*, healer::*, prober::*, proto::*, selector::Samples, store::*,
+use vobo_core::{
+    VoboCore, compiler::*, engine::*, healer::*, prober::*, proto::*, selector::Samples, store::*,
 };
 fn fixture() -> (CoreConfig, Vec<ProxyNode>, Samples) {
     let mut c = CoreConfig::default();
@@ -126,13 +126,13 @@ fn android_residential_never_falls_through() -> Result<()> {
     };
     for mode in [Mode::Smart, Mode::Direct, Mode::Global] {
         c.default_channel.mode = mode;
-        let table = zelu_core::rules::compile(&c, true)?;
+        let table = vobo_core::rules::compile(&c, true)?;
         assert_eq!(table[0], "IP-CIDR,192.0.2.0/24,data-r,no-resolve");
         assert_eq!(table[1], "IP-CIDR,192.0.2.0/24,REJECT,no-resolve");
         assert_eq!(table.last().unwrap(), "MATCH,REJECT");
     }
     assert_eq!(
-        zelu_core::rules::android_app_rule(&c, &route)?,
+        vobo_core::rules::android_app_rule(&c, &route)?,
         [
             "PROCESS-NAME,com.example.client,data-r",
             "PROCESS-NAME,com.example.client,REJECT"
@@ -140,15 +140,15 @@ fn android_residential_never_falls_through() -> Result<()> {
     );
     c.residential_channels[0].enabled = false;
     assert_eq!(
-        zelu_core::rules::compile(&c, true)?[0],
+        vobo_core::rules::compile(&c, true)?[0],
         "IP-CIDR,192.0.2.0/24,REJECT,no-resolve"
     );
     assert_eq!(
-        zelu_core::rules::android_app_rule(&c, &route)?,
+        vobo_core::rules::android_app_rule(&c, &route)?,
         ["PROCESS-NAME,com.example.client,REJECT"]
     );
     c.default_channel.enabled = false;
-    assert_eq!(zelu_core::rules::compile(&c, true)?, ["MATCH,REJECT"]);
+    assert_eq!(vobo_core::rules::compile(&c, true)?, ["MATCH,REJECT"]);
     Ok(())
 }
 #[test]
@@ -269,7 +269,7 @@ fn private_runtime_and_unix_path_limit() -> Result<()> {
         if existing {
             std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))?;
         }
-        let _core = ZeluCore::new_with_runtime(
+        let _core = VoboCore::new_with_runtime(
             Store::new(tmp.path())?,
             MockEngine::default(),
             Topology::SingleInstance,
@@ -310,10 +310,11 @@ async fn timeout_restores_healthy_lkg() -> Result<()> {
 async fn runtime_lkg_and_events() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = Store::new(tmp.path())?;
-    let mut core = ZeluCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+    let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
     let mut rx = core.subscribe();
     let (mut c, _, _) = fixture();
     core.apply(c.clone()).await?;
+    core.start().await?;
     rx.changed().await?;
     assert!(rx.borrow().residential_channels[0].locked);
     let before: Value = store.load(LKG)?;
@@ -354,7 +355,7 @@ fn ordered_diagnostics() {
 #[tokio::test]
 async fn slow_sample_does_not_block_commands_or_commit_stale_results() -> Result<()> {
     use tokio::{io::AsyncReadExt, net::UnixListener, time::timeout};
-    use zelu_core::subscription::{Cache, CacheEntry};
+    use vobo_core::subscription::{Cache, CacheEntry};
     let dir = tempfile::tempdir()?;
     let store = Store::new(dir.path())?;
     let (mut c, mut nodes, _) = fixture();
@@ -370,15 +371,16 @@ async fn slow_sample_does_not_block_commands_or_commit_stale_results() -> Result
             },
         )]),
     )?;
-    let mut core = ZeluCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+    let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
     let mut config = core.subscribe_config();
     core.apply(c.clone()).await?;
+    core.start().await?;
     config.changed().await?;
     assert_eq!(&*config.borrow(), core.config());
     let yaml: Value = serde_yaml_ng::from_str(&core.engine_mut().active["default"])?;
     let socket = UnixListener::bind(yaml["external-controller-unix"].as_str().unwrap())?;
     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(core));
-    let job = ZeluCore::schedule(&shared);
+    let job = VoboCore::schedule(&shared);
     let (mut stream, _) = timeout(Duration::from_secs(2), socket.accept()).await??;
     let mut buf = [0; 1024];
     let n = stream.read(&mut buf).await?;
@@ -426,5 +428,43 @@ fn acl_is_per_process_and_validated() -> Result<()> {
     assert!(compiler.compile(&c, &n, &s).is_ok());
     c.default_channel.allowed_ips = vec!["invalid".into()];
     assert!(compiler.compile(&c, &n, &s).is_err());
+    Ok(())
+}
+#[tokio::test]
+async fn verify_falls_back_to_sibling_chain_on_transport_error() -> Result<()> {
+    struct FlakyOld {
+        events: Mutex<Vec<String>>,
+    }
+    impl ProbePath for FlakyOld {
+        async fn select(&self, g: &str, n: &str) -> Result<()> {
+            self.events.lock().unwrap().push(format!("{g}:{n}"));
+            Ok(())
+        }
+        async fn measure(&self, p: &Probe) -> Result<(u32, std::net::IpAddr, std::net::IpAddr)> {
+            let calls = self.events.lock().unwrap().len();
+            if calls == 1 {
+                anyhow::bail!("transient reset on old chain");
+            }
+            let ip = p.expected.unwrap();
+            Ok((42, ip, ip))
+        }
+    }
+    let (c, n, s) = fixture();
+    let units = compiler().compile(&c, &n, &s)?;
+    let p = &units[1].probes[0];
+    let mut keys = p.chains.keys();
+    let first = keys.next().unwrap().clone();
+    let second = keys.next().unwrap().clone();
+    let path = FlakyOld {
+        events: Mutex::default(),
+    };
+    let (status, issue, selected) = verify(&path, p, Some(&first)).await?;
+    assert!(!status.locked);
+    assert!(issue.is_none());
+    assert_eq!(selected.as_deref(), Some(second.as_str()));
+    assert_eq!(
+        path.events.lock().unwrap().last().map(String::as_str),
+        Some(format!("data-r:{second}").as_str())
+    );
     Ok(())
 }

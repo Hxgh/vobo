@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞报告（请勿公开提交）
+    url: https://github.com/Hxgh/vobo/blob/main/SECURITY.md
+    about: 涉及凭据、泄漏或可利用漏洞的问题请按 SECURITY.md 私下报告。

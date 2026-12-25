@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
-use zelu_core::{proto::*, region::*, selector::*, subscription::*};
+use vobo_core::{proto::*, region::*, selector::*, subscription::*};
 #[test]
 fn yaml_and_userinfo() {
     let nodes=parse("a","proxies:\n - {name: 香港, type: socks5, server: example.com, port: 8080}\n - {name: broken}").unwrap();
@@ -103,15 +103,14 @@ fn sticky_dwell_and_immediate_loss() {
         let ranked = s.rank(pool(&c, &n, None, true), &samples, &c.policy, now);
         s.choose(&ranked, &samples, &c.policy, now).unwrap()
     };
-    assert_eq!(pick(100, 30, 0), "a");
-    assert_eq!(pick(110, 20, 301), "a");
-    assert_eq!(pick(300, 30, 302), "a");
-    assert_eq!(pick(300, 30, 303), "a");
-    assert_eq!(pick(300, 30, 304), "b");
-    for t in 305..309 {
-        assert_eq!(pick(40, 300, t), "b");
+    assert_eq!(pick(500, 200, 0), "a");
+    assert_eq!(pick(550, 180, 301), "a");
+    assert_eq!(pick(700, 200, 302), "a");
+    assert_eq!(pick(700, 200, 303), "b");
+    for t in 304..309 {
+        assert_eq!(pick(200, 700, t), "b");
     }
-    assert_eq!(pick(40, 0, 309), "a");
+    assert_eq!(pick(200, 0, 309), "a");
 }
 #[test]
 fn cooldown_reset() {
@@ -138,6 +137,45 @@ fn serde_defaults() {
     assert_eq!(c.default_channel.listen_host, "127.0.0.1");
     assert_eq!(c.default_channel.port, 7890);
     assert_eq!(ResidentialChannelConfig::at(1).unwrap().port, 7899);
-    assert_eq!(c.policy.latency_thresholds_ms, [120, 250, 500]);
+    assert_eq!(c.policy.latency_thresholds_ms, [600, 900, 1500]);
     assert_eq!(serde_json::from_value::<CoreConfig>(json!(c)).unwrap(), c);
+}
+#[test]
+fn pinned_selector_fallback_and_accessors() {
+    let (c, n) = fixture();
+    let mut s: Selector = serde_json::from_str("{}").unwrap();
+    assert_eq!(s.pinned, None);
+    assert_eq!(s.dwell_remaining(0, &c.policy), 0);
+    s.pinned = Some("b".into());
+    let samples = Samples::from([("a".into(), 50), ("b".into(), 300)]);
+    let ranked = s.rank(pool(&c, &n, None, true), &samples, &c.policy, 100);
+    assert_eq!(s.choose(&ranked, &samples, &c.policy, 100).as_deref(), Some("b"));
+    assert_eq!(s.since(), 100);
+    assert_eq!(s.streak(), 0);
+    assert_eq!(s.dwell_remaining(160, &c.policy), 240);
+    // When pinned node drops out of ranked, fall back instead of sticking.
+    let only_a = Samples::from([("a".into(), 50)]);
+    let ranked = s.rank(pool(&c, &n, None, true), &only_a, &c.policy, 170);
+    assert_eq!(s.choose(&ranked, &only_a, &c.policy, 170).as_deref(), Some("a"));
+    s.record("b", false, 170, &c.policy);
+    assert_eq!(s.cooldown_count(170), 1);
+    assert_eq!(s.cooldown_remaining("b", 200), 90);
+    assert_eq!(s.cooldown_count(290), 0);
+}
+#[test]
+fn region_counts_best_latency() {
+    let mk = |id: &str, region: &str| ProxyNode {
+        id: id.into(),
+        region: region.into(),
+        region_name: region.into(),
+        ..Default::default()
+    };
+    let nodes = [mk("a", "HK"), mk("b", "HK"), mk("c", "JP")];
+    let samples = Samples::from([("a".into(), 140), ("b".into(), 80), ("c".into(), 0)]);
+    let rows = counts_with_samples(&nodes, &samples);
+    assert_eq!(rows[0].code, "HK");
+    assert_eq!(rows[0].count, 2);
+    assert_eq!(rows[0].best_latency_ms, Some(80));
+    assert_eq!(rows[1].code, "JP");
+    assert_eq!(rows[1].best_latency_ms, None);
 }

@@ -2,6 +2,7 @@ const NS = "http://www.w3.org/2000/svg";
 
 const paths = {
   lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3",
+  pin: "M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z",
   smartphone: "M7 3h10a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM11 18h2",
   layers: "M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4",
   shield: "M12 3.5 5 6.5v5.5c0 4.5 3 7.5 7 8.5 4-1 7-4 7-8.5V6.5L12 3.5Z",
@@ -29,6 +30,12 @@ const paths = {
   trash: "M4.5 6.5h15M9.5 4h5M7.5 6.5v12a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-12M10 10.5v5m4-5v5",
   window: "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm10 0v4m4-4v4M2 8h20",
   info: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 14v-4m0-4h.01",
+  download: "M12 3.5v11.5m0 0-4.5-4.5m4.5 4.5 4.5-4.5M4.5 16.5v2.5a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-2.5",
+  upload: "M12 15V3.5m0 0-4.5 4.5M12 3.5l4.5 4.5M4.5 16.5v2.5a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-2.5",
+  camera: "M4 7.5h3l1.5-2h7l1.5 2h3A1.5 1.5 0 0 1 21.5 9v9.5A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5V9A1.5 1.5 0 0 1 4 7.5ZM12 16.5a3.25 3.25 0 1 0 0-6.5 3.25 3.25 0 0 0 0 6.5Z",
+  arrowRight: "M5 12h14m0 0-5-5m5 5-5 5",
+  terminal: "m5 7 5 5-5 5m7 0h7",
+  logout: "M9 20.5H5.5a1.5 1.5 0 0 1-1.5-1.5V5a1.5 1.5 0 0 1 1.5-1.5H9M16 17l5-5-5-5M21 12H9",
 };
 
 const iconCache = new Map();
@@ -86,7 +93,7 @@ export function setIconButton(btn, name, title, dropdown = false) {
 }
 
 /**
- * Unified icon button component shared across all Zelu surfaces.
+ * Unified icon button component shared across all Vobo surfaces.
  * @param {{
  *   icon: keyof typeof paths | "more",
  *   title: string,
@@ -124,17 +131,14 @@ export function createIconButton(opts) {
   return btn;
 }
 
-const KAN_BARS = [
-  [8, 9, 20, 10],
-  [36, 9, 20, 10],
-  [8, 27, 48, 10],
-  [8, 45, 20, 10],
-  [36, 45, 20, 10],
+const SPLIT_FORK_PATHS = [
+  ["primary", "M8 27.5H20.136L36.136 11.5H56V20.5H39.864L23.864 36.5H8Z"],
+  ["isolated", "M33.182 36.818L39.864 43.5H56V52.5H36.136L26.818 43.182Z"],
 ];
 
 /**
- * Pure Kan (☵) geometric brand mark.
- * @param {"idle" | "connecting" | "ready" | "active"} [state]
+ * A1 split-fork geometric brand mark (filled closed contours, compatible with kit/layout.css).
+ * @param {"idle" | "connecting" | "ready" | "active" | "degraded"} [state]
  */
 export function brandMark(state = "active") {
   const svg = document.createElementNS(NS, "svg");
@@ -143,27 +147,25 @@ export function brandMark(state = "active") {
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("class", "brand-mark");
   svg.setAttribute("data-state", state === "ready" ? "active" : state);
-  for (const [x, y, width, height] of KAN_BARS) {
-    const rect = document.createElementNS(NS, "rect");
-    rect.setAttribute("x", String(x));
-    rect.setAttribute("y", String(y));
-    rect.setAttribute("width", String(width));
-    rect.setAttribute("height", String(height));
-    svg.append(rect);
+  for (const [part, d] of SPLIT_FORK_PATHS) {
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("data-part", part);
+    path.setAttribute("d", d);
+    svg.append(path);
   }
   return svg;
 }
 
 /**
- * Brand mark state controller (idle dimmed / connecting pulse / active solid).
- * @param {"idle" | "connecting" | "active"} [initialState]
+ * Brand mark state controller (idle dimmed / connecting pulse / active solid / degraded split).
+ * @param {"idle" | "connecting" | "active" | "degraded"} [initialState]
  */
-export function createTrigram(initialState = "idle") {
+export function createBrandMark(initialState = "idle") {
   const el = brandMark(initialState);
   let state = initialState;
 
   /**
-   * @param {"idle" | "connecting" | "active"} nextState
+   * @param {"idle" | "connecting" | "active" | "degraded"} nextState
    * @param {boolean} [_instant]
    */
   function setState(nextState, _instant = false) {

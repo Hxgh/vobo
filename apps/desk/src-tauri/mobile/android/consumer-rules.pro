@@ -1,3 +1,3 @@
--keep class io.zelu.bridge.ZeluPlugin { *; }
--keep class io.zelu.bridge.ZeluVpn { *; }
--keep class io.zelu.bridge.ZeluTile { *; }
+-keep class io.vobo.bridge.VoboPlugin { *; }
+-keep class io.vobo.bridge.VoboVpn { *; }
+-keep class io.vobo.bridge.VoboTile { *; }

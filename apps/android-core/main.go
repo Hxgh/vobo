@@ -4,16 +4,16 @@ package main
 #include <stdint.h>
 #include <stdlib.h>
 
-typedef const char zelu_char;
-typedef int (*zelu_protect_fn)(int fd);
-typedef int (*zelu_pkg_fn)(int proto, const char* src_ip, int src_port, const char* dst_ip, int dst_port, char* out_buf, int out_cap, uint32_t* out_uid);
+typedef const char vobo_char;
+typedef int (*vobo_protect_fn)(int fd);
+typedef int (*vobo_pkg_fn)(int proto, const char* src_ip, int src_port, const char* dst_ip, int dst_port, char* out_buf, int out_cap, uint32_t* out_uid);
 
-static inline int zelu_call_protect(zelu_protect_fn fn, int fd) {
+static inline int vobo_call_protect(vobo_protect_fn fn, int fd) {
     return fn ? fn(fd) : 0;
 }
 
-static inline int zelu_call_pkg(
-    zelu_pkg_fn fn,
+static inline int vobo_call_pkg(
+    vobo_pkg_fn fn,
     int proto,
     const char* src_ip,
     int src_port,
@@ -57,8 +57,8 @@ import (
 var (
 	lifecycleMu   sync.Mutex
 	cbMu          sync.RWMutex
-	protectFn     C.zelu_protect_fn
-	pkgFn         C.zelu_pkg_fn
+	protectFn     C.vobo_protect_fn
+	pkgFn         C.vobo_pkg_fn
 	activeDupedFd = -1
 )
 
@@ -84,23 +84,23 @@ func isLoopbackAddr(address string) bool {
 	return err == nil && addr.Unmap().IsLoopback()
 }
 
-//export ZeluVersion
-func ZeluVersion() (result *C.char) {
+//export VoboVersion
+func VoboVersion() (result *C.char) {
 	defer recoverError(&result)
 	tags := strings.Join(features.Tags(), ",")
 	return C.CString(fmt.Sprintf("%s [%s]", constant.Version, tags))
 }
 
-//export ZeluFreeString
-func ZeluFreeString(s *C.char) {
+//export VoboFreeString
+func VoboFreeString(s *C.char) {
 	defer func() { _ = recover() }()
 	if s != nil {
 		C.free(unsafe.Pointer(s))
 	}
 }
 
-//export ZeluSetHomeDir
-func ZeluSetHomeDir(dir *C.zelu_char) (result *C.char) {
+//export VoboSetHomeDir
+func VoboSetHomeDir(dir *C.vobo_char) (result *C.char) {
 	defer recoverError(&result)
 	if dir == nil {
 		return cErr(errors.New("home dir is null"))
@@ -113,8 +113,8 @@ func ZeluSetHomeDir(dir *C.zelu_char) (result *C.char) {
 	return nil
 }
 
-//export ZeluSetSocketProtect
-func ZeluSetSocketProtect(fn C.zelu_protect_fn) {
+//export VoboSetSocketProtect
+func VoboSetSocketProtect(fn C.vobo_protect_fn) {
 	defer func() { _ = recover() }()
 	cbMu.Lock()
 	protectFn = fn
@@ -136,7 +136,7 @@ func ZeluSetSocketProtect(fn C.zelu_protect_fn) {
 		}
 		var hookErr error
 		err := conn.Control(func(fd uintptr) {
-			if C.zelu_call_protect(cb, C.int(fd)) == 0 {
+			if C.vobo_call_protect(cb, C.int(fd)) == 0 {
 				hookErr = errors.New("vpn protect socket failed")
 			}
 		})
@@ -147,8 +147,8 @@ func ZeluSetSocketProtect(fn C.zelu_protect_fn) {
 	}
 }
 
-//export ZeluSetPackageResolver
-func ZeluSetPackageResolver(fn C.zelu_pkg_fn) {
+//export VoboSetPackageResolver
+func VoboSetPackageResolver(fn C.vobo_pkg_fn) {
 	defer func() { _ = recover() }()
 	cbMu.Lock()
 	pkgFn = fn
@@ -181,7 +181,7 @@ func ZeluSetPackageResolver(fn C.zelu_pkg_fn) {
 
 		var outBuf [256]C.char
 		var outUID C.uint32_t
-		n := C.zelu_call_pkg(
+		n := C.vobo_call_pkg(
 			cb,
 			C.int(proto),
 			srcIP,
@@ -202,8 +202,8 @@ func ZeluSetPackageResolver(fn C.zelu_pkg_fn) {
 	}
 }
 
-//export ZeluUpdateSystemDNS
-func ZeluUpdateSystemDNS(csvAddrs *C.zelu_char) {
+//export VoboUpdateSystemDNS
+func VoboUpdateSystemDNS(csvAddrs *C.vobo_char) {
 	defer func() { _ = recover() }()
 	if csvAddrs == nil {
 		dns.UpdateSystemDNS(nil)
@@ -224,8 +224,8 @@ func ZeluUpdateSystemDNS(csvAddrs *C.zelu_char) {
 	dns.UpdateSystemDNS(addrs)
 }
 
-//export ZeluValidate
-func ZeluValidate(yaml *C.zelu_char) (result *C.char) {
+//export VoboValidate
+func VoboValidate(yaml *C.vobo_char) (result *C.char) {
 	defer recoverError(&result)
 	if yaml == nil {
 		return cErr(errors.New("yaml is null"))
@@ -269,8 +269,8 @@ func applyWithFd(cfg *config.Config, tunFd int, reloadOnly bool) error {
 	return nil
 }
 
-//export ZeluStart
-func ZeluStart(yaml *C.zelu_char, tunFd C.int) (result *C.char) {
+//export VoboStart
+func VoboStart(yaml *C.vobo_char, tunFd C.int) (result *C.char) {
 	defer recoverError(&result)
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
@@ -287,8 +287,8 @@ func ZeluStart(yaml *C.zelu_char, tunFd C.int) (result *C.char) {
 	return nil
 }
 
-//export ZeluReload
-func ZeluReload(yaml *C.zelu_char) (result *C.char) {
+//export VoboReload
+func VoboReload(yaml *C.vobo_char) (result *C.char) {
 	defer recoverError(&result)
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
@@ -305,8 +305,8 @@ func ZeluReload(yaml *C.zelu_char) (result *C.char) {
 	return nil
 }
 
-//export ZeluStop
-func ZeluStop() {
+//export VoboStop
+func VoboStop() {
 	defer func() { _ = recover() }()
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
