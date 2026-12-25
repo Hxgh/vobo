@@ -79,7 +79,8 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
         };
         let residential = matches!(r.target, RuleTarget::Residential(_));
         if single
-            && (!c.default_channel.enabled || c.default_channel.mode != Mode::Smart && !residential)
+            && !residential
+            && (!c.default_channel.enabled || c.default_channel.mode != Mode::Smart)
         {
             continue;
         }
@@ -96,6 +97,10 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
     }
     if single {
         if !c.default_channel.enabled {
+            if c.residential_channels.iter().any(|ch| ch.enabled) {
+                out.push("MATCH,DIRECT".into());
+                return Ok(out);
+            }
             return Ok(vec!["MATCH,REJECT".into()]);
         }
         match c.default_channel.mode {

@@ -32,3 +32,12 @@ pub async fn background<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), Str
         .map(|_| ())
         .map_err(|_| "VPN unavailable".into())
 }
+
+pub async fn add_tile<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<String, String> {
+    let reply = app
+        .state::<PluginHandle<R>>()
+        .run_mobile_plugin_async::<Value>("addTile", json!({}))
+        .await
+        .map_err(|_| String::from("Quick tile unavailable"))?;
+    Ok(reply["status"].as_str().unwrap_or("dismissed").to_string())
+}

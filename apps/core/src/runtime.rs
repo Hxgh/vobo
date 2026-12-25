@@ -131,6 +131,44 @@ impl<E: EngineAdapter> VoboCore<E> {
     pub fn config(&self) -> &CoreConfig {
         &self.active.config
     }
+    pub fn has_enabled_channels(&self) -> bool {
+        let c = &self.active.config;
+        c.default_channel.enabled || c.residential_channels.iter().any(|ch| ch.enabled)
+    }
+    pub fn can_start_current(&self) -> bool {
+        Self::snapshot_can_start(&self.active)
+    }
+    pub fn can_resume(store: &Store) -> bool {
+        let snapshot = match store.load_readonly::<Option<Snapshot>>(LKG) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => match store.load_readonly::<CoreConfig>(CONFIG) {
+                Ok(config) => Snapshot {
+                    config,
+                    ..Default::default()
+                },
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        Self::snapshot_can_start(&snapshot)
+    }
+    fn snapshot_can_start(snapshot: &Snapshot) -> bool {
+        let c = &snapshot.config;
+        let has_enabled_sub = c.subscriptions.iter().any(|s| s.enabled);
+        let has_default_nodes = !pool(c, &snapshot.nodes, None, false).is_empty();
+        let default_ok = c.default_channel.enabled
+            && (c.default_channel.mode == Mode::Direct || has_enabled_sub || has_default_nodes);
+        let res_ok = c.residential_channels.iter().any(|ch| {
+            ch.enabled
+                && c.exits
+                    .iter()
+                    .any(|e| e.id == ch.exit_id && !e.server.is_empty() && e.port > 0)
+                && (ch.transit == Transit::Direct
+                    || has_enabled_sub
+                    || !pool(c, &snapshot.nodes, Some(&ch.transit), true).is_empty())
+        });
+        default_ok || res_ok
+    }
     pub fn nodes(&self) -> &[ProxyNode] {
         &self.active.nodes
     }
@@ -524,9 +562,16 @@ impl<E: EngineAdapter> VoboCore<E> {
                 remove_socket(&old.endpoint);
             }
         }
+        let has_units = !units.is_empty();
         self.active = next;
         self.units = units;
-        self.started = true;
+        self.started = self.compiler.topology != Topology::SingleInstance || has_units;
+        if !has_units {
+            self.checks.clear();
+            self.status.default_channel = ChannelStatus::default();
+            self.status.residential_channels.clear();
+            self.status.healthy_by_subscription.clear();
+        }
         self.notify(vec![]);
         Ok(())
     }

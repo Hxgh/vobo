@@ -54,6 +54,13 @@ fn decode_qr(width: u32, height: u32, luma: Vec<u8>) -> Result<String, String> {
 async fn move_to_back(app: AppHandle) -> Result<(), String> {
     tauri_plugin_vobo::background(&app).await
 }
+#[tauri::command]
+async fn add_quick_tile(window: tauri::Webview, app: AppHandle) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("Unauthorized window".into());
+    }
+    tauri_plugin_vobo::add_tile(&app).await
+}
 #[tauri::mobile_entry_point]
 pub fn run() {
     tauri::Builder::default()
@@ -67,7 +74,8 @@ pub fn run() {
             get_status,
             suggest_port,
             decode_qr,
-            move_to_back
+            move_to_back,
+            add_quick_tile
         ])
         .run(tauri::generate_context!())
         .expect("Android host");
@@ -133,6 +141,7 @@ struct Api {
     reload: Apply,
     start: unsafe extern "C" fn(*const c_char, i32) -> ErrorPtr,
     stop: unsafe extern "C" fn(),
+    flush: unsafe extern "C" fn(),
     free: unsafe extern "C" fn(ErrorPtr),
     _library: libloading::Library,
 }
@@ -155,6 +164,7 @@ impl Api {
                 start: *lib.get(b"VoboStart")?,
                 reload: *lib.get(b"VoboReload")?,
                 stop: *lib.get(b"VoboStop")?,
+                flush: *lib.get(b"VoboFlushNetwork")?,
                 free: *lib.get(b"VoboFreeString")?,
                 _library: lib,
             };
@@ -170,6 +180,26 @@ impl Api {
         Ok(())
     }
 }
+fn prebind_sockets(sockets: &[std::net::SocketAddr]) -> Result<()> {
+    let mut guards = Vec::with_capacity(sockets.len());
+    for addr in sockets {
+        let listener = std::net::TcpListener::bind(addr)
+            .with_context(|| format!("port unavailable: {addr}"))?;
+        guards.push(listener);
+    }
+    drop(guards);
+    Ok(())
+}
+fn project_config(config: &vobo_proto::CoreConfig, running: bool) -> vobo_proto::CoreConfig {
+    let mut projected = config.clone();
+    if !running {
+        projected.default_channel.enabled = false;
+        for ch in &mut projected.residential_channels {
+            ch.enabled = false;
+        }
+    }
+    projected
+}
 struct AndroidEngine {
     api: &'static Api,
     running: bool,
@@ -181,6 +211,7 @@ impl EngineAdapter for AndroidEngine {
             .check(unsafe { (self.api.validate)(yaml.as_ptr()) })
     }
     fn start(&mut self, u: &ChannelUnit) -> Result<()> {
+        prebind_sockets(&u.sockets)?;
         let yaml = CString::new(u.yaml.as_str())?;
         let s = service()?;
         let mut env = s.vm.attach_current_thread()?;
@@ -196,7 +227,14 @@ impl EngineAdapter for AndroidEngine {
         }
         Ok(())
     }
-    fn reload(&mut self, _: &ChannelUnit, u: &ChannelUnit) -> Result<()> {
+    fn reload(&mut self, old: &ChannelUnit, u: &ChannelUnit) -> Result<()> {
+        let added: Vec<_> = u
+            .sockets
+            .iter()
+            .copied()
+            .filter(|addr| !old.sockets.iter().any(|prev| prev.port() == addr.port()))
+            .collect();
+        prebind_sockets(&added)?;
         let yaml = CString::new(u.yaml.as_str())?;
         self.api.check(unsafe { (self.api.reload)(yaml.as_ptr()) })
     }
@@ -266,7 +304,12 @@ impl Host {
                         last = Some(view.clone());
                         json!({"status":view})
                     },
-                    Ok(()) = config.changed() => json!({"config":*config.borrow_and_update()}),
+                    Ok(()) = config.changed() => {
+                        let Some(core) = watched.upgrade() else { break };
+                        let raw = config.borrow_and_update().clone();
+                        let running = core.lock().await.engine_mut().running;
+                        json!({"config": project_config(&raw, running)})
+                    },
                     else=>break,
                 };
                 let _ = s.send(event);
@@ -296,24 +339,21 @@ impl Host {
             if matches!(command, CoreCommand::Stop) {
                 core.stop()?;
             }
-            if matches!(command, CoreCommand::Start)
-                && !core.config().default_channel.enabled
-                && !core.config().residential_channels.iter().any(|c| c.enabled)
-            {
+            if matches!(command, CoreCommand::Start) && !core.has_enabled_channels() {
                 let mut c = core.config().clone();
-                ensure!(!c.subscriptions.is_empty(), "Missing subscription");
+                ensure!(
+                    c.subscriptions.iter().any(|s| s.enabled),
+                    "Missing enabled subscription"
+                );
                 c.default_channel.enabled = true;
                 command = CoreCommand::Apply(Box::new(c));
             }
+            if matches!(command, CoreCommand::Start) {
+                ensure!(core.can_start_current(), "Cannot start VPN with current config");
+            }
             if matches!(command, CoreCommand::GetConfig | CoreCommand::Stop) {
-                let mut config = core.config().clone();
-                if !core.engine_mut().running {
-                    config.default_channel.enabled = false;
-                    for ch in &mut config.residential_channels {
-                        ch.enabled = false;
-                    }
-                }
-                let view = json!({"config":config});
+                let running = core.engine_mut().running;
+                let view = json!({"config": project_config(core.config(), running)});
                 if matches!(command, CoreCommand::Stop) {
                     service()?.send(view.clone())?;
                 }
@@ -322,6 +362,7 @@ impl Host {
             if matches!(command, CoreCommand::Status) {
                 return Ok(json!({"status":core.display_status()}));
             }
+            let is_apply = matches!(&command, CoreCommand::Apply(_));
             if let CoreCommand::Apply(c) = &mut command {
                 c.default_channel.take_system_proxy = false;
             }
@@ -332,24 +373,71 @@ impl Host {
                         || c.residential_channels.iter().any(|r| r.enabled)
             );
             let mut resume = matches!(command, CoreCommand::Start);
-            let reply = core.execute(command).await?;
+            let mut reply = core.execute(command).await?;
+            if is_apply
+                && !start_if_stopped
+                && !matches!(reply, CoreReply::Error(_))
+                && core.engine_mut().running
+            {
+                core.stop()?;
+                reply = CoreReply::Status(Box::new(core.status()));
+            }
             if start_if_stopped
                 && !matches!(reply, CoreReply::Error(_))
                 && core.status().state == vobo_proto::RunState::Stopped
             {
-                if let CoreReply::Error(e) = core.execute(CoreCommand::Start).await? {
-                    anyhow::bail!(e);
+                ensure!(core.can_start_current(), "Cannot start VPN with current config");
+                match core.execute(CoreCommand::Start).await? {
+                    CoreReply::Error(e) => anyhow::bail!(e),
+                    next => reply = next,
                 }
                 resume = true;
             }
-            if resume {
-                service()?.send(json!({"config":core.config()}))?;
+            if resume || (is_apply && !start_if_stopped && !matches!(reply, CoreReply::Error(_))) {
+                let running = core.engine_mut().running;
+                service()?.send(json!({"config": project_config(core.config(), running)}))?;
             }
             Ok(serde_json::to_value(reply)?)
         })
     }
 }
 
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_vobo_bridge_VoboTile_nativeCanResume(
+    mut env: JNIEnv,
+    _: JObject,
+    path: JString,
+    key: JByteArray,
+) -> jboolean {
+    let ok = (|| -> Result<bool> {
+        let path: String = env.get_string(&path)?.into();
+        let key: [u8; 32] = env
+            .convert_byte_array(key)?
+            .try_into()
+            .ok()
+            .context("Invalid key")?;
+        let store = Store::encrypted(&path, key)?;
+        Ok(VoboCore::<AndroidEngine>::can_resume(&store))
+    })()
+    .unwrap_or(false);
+    ok.into()
+}
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeNetworkChanged(_: JNIEnv, _: JObject) {
+    if let Ok(guard) = HOST.try_lock()
+        && let Some(host) = guard.as_ref()
+    {
+        let core = host.core.clone();
+        host.rt.spawn(async move {
+            let mut guard = core.lock().await;
+            if guard.engine_mut().running {
+                // SAFETY: library remains pinned while Host is alive.
+                unsafe { (guard.engine_mut().api.flush)() };
+                let _ = guard.execute(CoreCommand::Check).await;
+            }
+        });
+    }
+}
 #[unsafe(no_mangle)]
 extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeInit(
     mut env: JNIEnv,

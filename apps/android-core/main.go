@@ -31,7 +31,6 @@ import "C"
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -52,6 +51,7 @@ import (
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/ntp/ntp"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 var (
@@ -73,15 +73,6 @@ func cErr(err error) *C.char {
 		return nil
 	}
 	return C.CString(err.Error())
-}
-
-func isLoopbackAddr(address string) bool {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Unmap().IsLoopback()
 }
 
 //export VoboVersion
@@ -236,21 +227,29 @@ func VoboValidate(yaml *C.vobo_char) (result *C.char) {
 	return nil
 }
 
+func closeActiveConnections() {
+	if statistic.DefaultManager == nil {
+		return
+	}
+	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+		_ = c.Close()
+		return true
+	})
+}
+
 func applyWithFd(cfg *config.Config, tunFd int, reloadOnly bool) error {
-	if reloadOnly {
-		if activeDupedFd < 0 {
-			return errors.New("tun not started")
-		}
-	} else {
-		if tunFd <= 0 || activeDupedFd >= 0 {
-			return errors.New("invalid tun state")
-		}
+	if err := validateTunState(activeDupedFd, tunFd, reloadOnly); err != nil {
+		return err
+	}
+	dupedThisCall := false
+	if !reloadOnly {
 		duped, err := syscall.Dup(tunFd)
 		if err != nil {
 			return fmt.Errorf("dup tun fd: %w", err)
 		}
 		syscall.CloseOnExec(duped)
 		activeDupedFd = duped
+		dupedThisCall = true
 	}
 	cfg.General.Tun.Enable = true
 	cfg.General.Tun.FileDescriptor = activeDupedFd
@@ -264,9 +263,25 @@ func applyWithFd(cfg *config.Config, tunFd int, reloadOnly bool) error {
 		hub.ApplyConfig(cfg)
 	}
 	if !listener.GetTunConf().Enable {
+		if dupedThisCall && activeDupedFd >= 0 {
+			_ = syscall.Close(activeDupedFd)
+			activeDupedFd = -1
+		}
 		return errors.New("tun unavailable")
 	}
 	return nil
+}
+
+//export VoboFlushNetwork
+func VoboFlushNetwork() {
+	defer func() { _ = recover() }()
+	lifecycleMu.Lock()
+	defer lifecycleMu.Unlock()
+	if activeDupedFd < 0 {
+		return
+	}
+	dns.FlushCacheWithDefaultResolver()
+	closeActiveConnections()
 }
 
 //export VoboStart
@@ -328,6 +343,7 @@ func VoboStop() {
 	// establish/dup may reuse the same numbers and hit the Equal fast path.
 	listener.ReCreateTun(LC.Tun{}, tunnel.Tunnel)
 	executor.Shutdown()
+	closeActiveConnections()
 	activeDupedFd = -1
 }
 

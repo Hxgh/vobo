@@ -31,6 +31,12 @@ impl Store {
         Ok(store)
     }
     pub fn load<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        self.load_inner(key, true)
+    }
+    pub fn load_readonly<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        self.load_inner(key, false)
+    }
+    fn load_inner<T: DeserializeOwned + Default>(&self, key: &str, migrate: bool) -> Result<T> {
         match fs::read(self.0.join(key)) {
             Ok(b) => {
                 if let Some(data) = b.strip_prefix(HEADER) {
@@ -48,7 +54,7 @@ impl Store {
                     return Ok(serde_json::from_slice(&plain)?);
                 }
                 let value = serde_json::from_slice(&b)?;
-                if self.1.is_some() {
+                if migrate && self.1.is_some() {
                     self.write(key, &b)?;
                 }
                 Ok(value)

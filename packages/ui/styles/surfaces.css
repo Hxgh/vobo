@@ -535,6 +535,7 @@ dialog::backdrop {
   border-top: 1px solid var(--inset-line);
   background: var(--subtle);
 }
+.traffic-legend:not(:has(.traffic-stats:not(:empty))) { display: none; }
 .traffic-stats {
   display: flex;
   flex-wrap: wrap;

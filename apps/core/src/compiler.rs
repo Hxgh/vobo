@@ -279,10 +279,14 @@ impl Compiler {
                 } else {
                     d.auth.as_ref()
                 },
-                match d.mode {
-                    Mode::Smart => None,
-                    Mode::Global => Some("default"),
-                    Mode::Direct => Some("DIRECT"),
+                if single {
+                    None
+                } else {
+                    match d.mode {
+                        Mode::Smart => None,
+                        Mode::Global => Some("default"),
+                        Mode::Direct => Some("DIRECT"),
+                    }
                 },
             ));
         }

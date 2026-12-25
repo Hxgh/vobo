@@ -1,1 +1,8 @@
-<resources><string name="vobo_tile_label">Vobo</string></resources>
+<resources>
+    <string name="vobo_tile_label">Vobo</string>
+    <string name="vobo_tile_on">Connected</string>
+    <string name="vobo_tile_connecting">Connecting…</string>
+    <string name="vobo_tile_off">Disconnected</string>
+    <string name="vobo_disconnect">Disconnect</string>
+    <string name="vobo_connect_failed">Could not connect. Open Vobo to check.</string>
+</resources>

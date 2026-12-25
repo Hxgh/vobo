@@ -1,6 +1,8 @@
 package io.vobo.bridge
 
 import android.app.Activity
+import android.app.StatusBarManager
+import android.graphics.drawable.Icon
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -70,6 +72,30 @@ class VoboPlugin(private val activity: Activity) : Plugin(activity) {
         main.post {
             activity.moveTaskToBack(true)
             invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun addTile(invoke: Invoke) {
+        main.post {
+            val sbm = activity.getSystemService(StatusBarManager::class.java)
+            if (sbm == null) {
+                invoke.reject("internal")
+                return@post
+            }
+            val component = ComponentName(activity, VoboTile::class.java)
+            val label = activity.getString(R.string.vobo_tile_label)
+            val icon = Icon.createWithResource(activity, R.drawable.vobo_tile)
+            runCatching {
+                sbm.requestAddTileService(component, label, icon, activity.mainExecutor) { result ->
+                    val status = when (result) {
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> "added"
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> "already_added"
+                        else -> "dismissed"
+                    }
+                    invoke.resolve(JSObject().put("status", status))
+                }
+            }.onFailure { invoke.reject("internal") }
         }
     }
 

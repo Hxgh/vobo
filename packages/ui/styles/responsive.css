@@ -110,8 +110,12 @@
 }
 @media (pointer: coarse) {
   .switch, .icon-btn, .region-chip, .region-cell { min-height: 36px; min-width: 34px; }
+  .segmented { height: auto; min-height: 42px; }
   .segmented button { min-height: 36px; }
   .settings-item { min-height: max(var(--row-setting), 54px); }
+}
+@media (hover: none) and (pointer: coarse) {
+  .qr-drop-hint { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

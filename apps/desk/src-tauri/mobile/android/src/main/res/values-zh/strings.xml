@@ -1,1 +1,8 @@
-<resources><string name="vobo_tile_label">伏波</string></resources>
+<resources>
+    <string name="vobo_tile_label">伏波</string>
+    <string name="vobo_tile_on">已连接</string>
+    <string name="vobo_tile_connecting">连接中…</string>
+    <string name="vobo_tile_off">未连接</string>
+    <string name="vobo_disconnect">断开</string>
+    <string name="vobo_connect_failed">无法连接，请打开伏波查看</string>
+</resources>

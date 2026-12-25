@@ -152,6 +152,167 @@ fn android_residential_never_falls_through() -> Result<()> {
     Ok(())
 }
 #[test]
+fn android_residential_only_preserves_system_traffic() -> Result<()> {
+    let (mut c, n, s) = fixture();
+    c.default_channel.enabled = false;
+    c.rules.push(CustomRule {
+        pattern: "example.com".into(),
+        match_type: MatchType::DomainSuffix,
+        target: RuleTarget::Residential("r".into()),
+        ..Default::default()
+    });
+    c.rules.push(CustomRule {
+        pattern: "blocked.example.com".into(),
+        match_type: MatchType::DomainSuffix,
+        target: RuleTarget::DefaultProxy,
+        ..Default::default()
+    });
+    let compiler = Compiler::new(std::path::Path::new("."), Topology::SingleInstance);
+    let units = compiler.compile(&c, &n, &s)?;
+    assert_eq!(units.len(), 1);
+    let cfg: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+    let listeners = cfg["listeners"].as_array().unwrap();
+    assert!(!listeners.iter().any(|l| l["name"] == "main"));
+    assert!(listeners.iter().any(|l| l["name"] == "data-r" && l["proxy"] == "data-r"));
+    assert!(listeners.iter().any(|l| l["name"] == "probe-r" && l["proxy"] == "probe-r"));
+    let rules = cfg["rules"].as_array().unwrap();
+    assert_eq!(
+        rules.iter().map(|r| r.as_str().unwrap()).collect::<Vec<_>>(),
+        vec![
+            "DOMAIN-SUFFIX,example.com,data-r",
+            "DOMAIN-SUFFIX,example.com,REJECT",
+            "MATCH,DIRECT",
+        ]
+    );
+    Ok(())
+}
+#[test]
+fn android_main_listener_obeys_residential_rules_in_all_modes() -> Result<()> {
+    let (mut c, n, s) = fixture();
+    let compiler = Compiler::new(std::path::Path::new("."), Topology::SingleInstance);
+    for mode in [Mode::Smart, Mode::Global, Mode::Direct] {
+        c.default_channel.mode = mode;
+        let units = compiler.compile(&c, &n, &s)?;
+        let cfg: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+        let main = cfg["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == "main")
+            .unwrap();
+        assert!(main.get("proxy").is_none());
+        let data = cfg["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == "data-r")
+            .unwrap();
+        assert_eq!(data["proxy"], "data-r");
+    }
+    Ok(())
+}
+#[test]
+fn android_direct_exit_without_subscriptions() -> Result<()> {
+    let (mut c, _, s) = fixture();
+    c.subscriptions.clear();
+    c.default_channel.enabled = false;
+    c.residential_channels[0].transit = Transit::Direct;
+    let compiler = Compiler::new(std::path::Path::new("."), Topology::SingleInstance);
+    let units = compiler.compile(&c, &[], &s)?;
+    let cfg: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+    let data_group = cfg["proxy-groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "data-r")
+        .unwrap();
+    let proxies = data_group["proxies"].as_array().unwrap();
+    assert_eq!(proxies[0], "REJECT");
+    assert_eq!(proxies[1], "chain-r-exit");
+    assert!(!proxies.iter().any(|p| p == "DIRECT" || p == "default"));
+
+    c.residential_channels[0].transit = Transit::FollowDefault;
+    let units = compiler.compile(&c, &[], &s)?;
+    let cfg: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+    let data_group = cfg["proxy-groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "data-r")
+        .unwrap();
+    assert_eq!(data_group["proxies"], json!(["REJECT"]));
+    Ok(())
+}
+#[test]
+fn android_can_resume_matrix() -> Result<()> {
+    let save_cfg = |c: &CoreConfig| -> Result<bool> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::encrypted(dir.path(), [7u8; 32])?;
+        store.save(CONFIG, c)?;
+        Ok(VoboCore::<MockEngine>::can_resume(&store))
+    };
+    let dir = tempfile::tempdir()?;
+    let empty_store = Store::encrypted(dir.path(), [7u8; 32])?;
+    assert!(!VoboCore::<MockEngine>::can_resume(&empty_store));
+    std::fs::write(dir.path().join(LKG), b"corrupt")?;
+    assert!(!VoboCore::<MockEngine>::can_resume(&empty_store));
+
+    let mut c = CoreConfig::default();
+    assert!(!save_cfg(&c)?);
+
+    c.default_channel.enabled = true;
+    assert!(!save_cfg(&c)?);
+    c.default_channel.mode = Mode::Direct;
+    assert!(save_cfg(&c)?);
+
+    c.default_channel.mode = Mode::Smart;
+    c.subscriptions.push(SubscriptionSource {
+        id: "s".into(),
+        enabled: false,
+        ..Default::default()
+    });
+    assert!(!save_cfg(&c)?);
+    c.subscriptions[0].enabled = true;
+    assert!(save_cfg(&c)?);
+
+    let mut res_only = CoreConfig::default();
+    res_only.exits.push(ResidentialExit {
+        id: "x".into(),
+        server: "192.0.2.1".into(),
+        port: 443,
+        ..Default::default()
+    });
+    res_only.residential_channels.push(ResidentialChannelConfig {
+        id: "r".into(),
+        exit_id: "x".into(),
+        enabled: true,
+        transit: Transit::FollowDefault,
+        ..Default::default()
+    });
+    assert!(!save_cfg(&res_only)?);
+    res_only.residential_channels[0].transit = Transit::Direct;
+    assert!(save_cfg(&res_only)?);
+    Ok(())
+}
+#[tokio::test]
+async fn android_disable_last_channel_stops_runtime() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path())?;
+    let mut core = VoboCore::new(store, MockEngine::default(), Topology::SingleInstance)?;
+    let (mut c, _, _) = fixture();
+    c.residential_channels.clear();
+    c.default_channel.mode = Mode::Direct;
+    core.apply(c.clone()).await?;
+    core.start().await?;
+    assert_eq!(core.status().state, RunState::Running);
+
+    c.default_channel.enabled = false;
+    core.apply(c).await?;
+    assert_eq!(core.status().state, RunState::Stopped);
+    assert!(!core.has_enabled_channels());
+    Ok(())
+}
+#[test]
 fn ports_and_lan() {
     let (mut c, n, s) = fixture();
     let build = |c: &CoreConfig| compiler().compile(c, &n, &s).is_ok();
