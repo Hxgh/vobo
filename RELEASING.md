@@ -15,11 +15,14 @@
   - （`apps/desk/src-tauri/mobile/Cargo.toml` 为内部路径依赖插件，独立维护版本。）
 - 预发布版本不会触发上述版本一致性阻塞，但仍按内嵌版本号打包；由于更新器仅推送严格更高版本（`!prerelease && latest > current`），从预发布升级到同号正式版需手动下载安装。
 
-## 签名 Secrets（严格全有或全无，防静默回退）
+## 签名 Secrets（无需付费开发者账号，严格全有或全无）
 
-- **macOS 签名**：`APPLE_SIGN_ID`、`APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`。三项全无时自动构建 `-unsigned` ad-hoc 包；仅配置部分时工作流直接失败。
+参考 `fesen` / `jance` / `insen` 等开源客户端惯例，正式发版**不要求**付费 Apple / Google / Windows 开发者账号：
+
+- **Android 签名（离线自签 keystore）**：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS`（可选 `ANDROID_KEY_PASS`，缺省同 keystore 密码）。使用 JDK `keytool` 本地生成长期 PKCS12 证书并妥善离线备份（切勿入仓），即可稳定签名正式版 APK（`vobo_X.Y.Z_android-arm64.apk`），无需 Google Play 账号。仅配置部分直接失败；三项全无时仅允许预发布或 `publish_release=false` 的手动演练回退 `-debug` 包，稳定版正式发布缺失签名直接失败。
+- **macOS 签名（可选）**：`APPLE_SIGN_ID`、`APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`。三项全无时自动构建 `-unsigned` ad-hoc 包（正式发版同样允许，用户首次打开在「系统设置 → 隐私与安全性」中放行）；仅配置部分时工作流直接失败。
 - **macOS 公证（可选，依赖签名）**：`APPLE_ID`、`APPLE_APP_PASSWORD`、`APPLE_TEAM_ID`。与签名分离校验，仅配置部分或在未签名时配置公证凭据均直接失败。临时钥匙串通过 `if: always()` 清理。
-- **Android 签名**：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS`（可选 `ANDROID_KEY_PASS`，缺省同 keystore 密码）。仅配置部分直接失败；三项全无时仅允许预发布或 `publish_release=false` 的手动演练回退 `-debug` 包，稳定版正式发布缺失签名直接失败。
+- **Windows**：未配置代码签名证书时发布未签名 NSIS 安装包，统一通过 `SHA256SUMS.txt` 校验完整性。
 
 ## 发布步骤
 
