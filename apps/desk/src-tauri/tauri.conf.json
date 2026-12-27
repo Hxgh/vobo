@@ -1,6 +1,6 @@
 {
   "productName": "Vobo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "io.vobo.client",
   "build": {
     "frontendDist": "../dist",

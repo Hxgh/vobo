@@ -39,9 +39,7 @@ impl Controller {
                 #[cfg(unix)]
                 Endpoint::Local(path) => Box::new(tokio::net::UnixStream::connect(path).await?),
                 #[cfg(windows)]
-                Endpoint::Local(path) => {
-                    Box::new(tokio::net::windows::named_pipe::ClientOptions::new().open(path)?)
-                }
+                Endpoint::Local(path) => Box::new(open_pipe(path).await?),
             };
             let (mut tx, conn) = http1::handshake(TokioIo::new(stream)).await?;
             let req = Request::builder()
@@ -142,6 +140,26 @@ impl Controller {
             serde_json::from_value(self.request("GET", "/traffic", Value::Null).await?)?;
         v.timestamp = crate::now();
         Ok(v)
+    }
+}
+#[cfg(windows)]
+async fn open_pipe(path: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut wait = Duration::from_millis(10);
+    loop {
+        match ClientOptions::new().open(path) {
+            Ok(pipe) => return Ok(pipe),
+            Err(e) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if e.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) || remaining.is_zero() {
+                    return Err(e.into());
+                }
+                tokio::time::sleep(wait.min(remaining)).await;
+                wait = (wait * 2).min(Duration::from_millis(100));
+            }
+        }
     }
 }
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}

@@ -578,12 +578,20 @@ impl<E: EngineAdapter> VoboCore<E> {
     pub fn stop(&mut self) -> Result<()> {
         self.generation = self.generation.wrapping_add(1);
         let mut result = self.guard.restore();
+        if let Err(ref e) = result {
+            let _ = self
+                .diagnostics
+                .log("error", &format!("system proxy restore failed: {e}"));
+        }
         self.units.retain(|u| match self.engine.stop(&u.id) {
             Ok(()) => {
                 remove_socket(&u.endpoint);
                 false
             }
             Err(e) => {
+                let _ = self
+                    .diagnostics
+                    .log("error", &format!("engine stop failed ({}): {e}", u.id));
                 if result.is_ok() {
                     result = Err(e);
                 }
@@ -916,16 +924,26 @@ impl<E: EngineAdapter> VoboCore<E> {
                 let b = self.backoff.entry(u.id.clone()).or_default();
                 if now >= b.next {
                     b.fail(now);
-                    if self.engine.start(u).is_ok()
-                        && healer::confirm(&mut self.engine, u, Duration::from_secs(3))
-                            .await
-                            .is_ok()
-                    {
-                        self.next_sample = 0;
-                        for p in &u.probes {
-                            self.checks.remove(&p.id);
+                    match self.engine.start(u) {
+                        Ok(()) => match healer::confirm(&mut self.engine, u, Duration::from_secs(3)).await {
+                            Ok(()) => {
+                                self.next_sample = 0;
+                                for p in &u.probes {
+                                    self.checks.remove(&p.id);
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                let _ = self
+                                    .diagnostics
+                                    .log("warn", &format!("restart confirm failed ({}): {e}", u.id));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = self
+                                .diagnostics
+                                .log("warn", &format!("restart failed ({}): {e}", u.id));
                         }
-                        continue;
                     }
                     self.engine.stop(&u.id)?;
                 }
@@ -1337,6 +1355,7 @@ impl<E: EngineAdapter> VoboCore<E> {
         Ok(())
     }
     async fn update_rules_now(&mut self) -> Result<()> {
+        ensure!(self.started, "start Vobo before updating rules");
         let dir = self.compiler.rule_dir.clone().context("no rule baseline")?;
         let root = dir.parent().context("missing rule root")?.to_owned();
         let proxy = self.healthy_proxy()?;
@@ -1350,6 +1369,7 @@ impl<E: EngineAdapter> VoboCore<E> {
         Ok(())
     }
     async fn install_rules(&mut self, candidate: tempfile::TempDir) -> Result<()> {
+        ensure!(self.started, "start Vobo before updating rules");
         let old = self.compiler.rule_dir.clone().context("no rule baseline")?;
         if crate::rules::SETS.iter().all(|name| {
             let file=format!("{name}.mrs");
@@ -1363,11 +1383,26 @@ impl<E: EngineAdapter> VoboCore<E> {
         std::fs::rename(candidate.path(), &path)?;
         self.compiler.rule_dir = Some(path.clone());
         let result: Result<()> = async {
-            let next = self.compiler.compile(
+            let compiled = self.compiler.compile(
                 &self.active.config,
                 &self.active.nodes,
                 &self.active.samples,
             )?;
+            let next = if self.compiler.topology == Topology::MultiProcess {
+                if let Some(pos) = self.units.iter().position(|u| u.id == "default") {
+                    let default_unit = compiled
+                        .into_iter()
+                        .find(|u| u.id == "default")
+                        .context("missing default channel")?;
+                    let mut units = self.units.clone();
+                    units[pos] = default_unit;
+                    units
+                } else {
+                    self.units.clone()
+                }
+            } else {
+                compiled
+            };
             // Generation paths are immutable. The pointer is committed only after
             // isolated validation and a successful start; rollback still sees old files.
             let selected = &self.status.default_channel.current_node;
@@ -1378,11 +1413,9 @@ impl<E: EngineAdapter> VoboCore<E> {
                 &next,
                 Duration::from_secs(5),
                 async {
-                    if let Some(node) = selected {
-                        let unit = next
-                            .iter()
-                            .find(|u| u.id == "default")
-                            .context("missing default channel")?;
+                    if let Some(node) = selected
+                        && let Some(unit) = next.iter().find(|u| u.id == "default")
+                    {
                         Controller::from(unit).select("default", node).await?;
                     }
                     store.save(crate::rules::CURRENT, &version)
@@ -2374,6 +2407,139 @@ mod tests {
         assert_eq!(flows[1].chains, vec!["SG-01", "Home US"]);
         assert_eq!(flows[2].chains, vec!["Home US"]);
         assert_eq!(flows[3].chains, vec!["DIRECT"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_rules_rejects_when_stopped() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let files = |tag: &[u8]| -> Result<tempfile::TempDir> {
+            let dir = tempfile::tempdir_in(tmp.path())?;
+            for name in crate::rules::SETS {
+                std::fs::write(dir.path().join(format!("{name}.mrs")), tag)?;
+            }
+            Ok(dir)
+        };
+        let old = files(b"old")?;
+        core.compiler.rule_dir = Some(old.path().to_owned());
+        let mut config = CoreConfig::default();
+        config.default_channel.enabled = true;
+        core.apply(config).await?;
+        assert!(!core.started);
+        assert!(core.execute(CoreCommand::UpdateRules).await.is_err());
+        assert!(core.install_rules(files(b"new")?).await.is_err());
+        assert!(!core.started);
+        assert!(core.engine.active.is_empty());
+        assert!(
+            store
+                .load::<Option<uuid::Uuid>>(crate::rules::CURRENT)?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_rules_preserves_residential_unit_on_sample_reorder() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::MultiProcess)?;
+        let files = |tag: &[u8]| -> Result<tempfile::TempDir> {
+            let dir = tempfile::tempdir_in(tmp.path())?;
+            for name in crate::rules::SETS {
+                std::fs::write(dir.path().join(format!("{name}.mrs")), tag)?;
+            }
+            Ok(dir)
+        };
+        let old = files(b"old")?;
+        core.compiler.rule_dir = Some(old.path().to_owned());
+        let nodes = vec![
+            ProxyNode {
+                id: "n1".into(),
+                subscription_id: "s".into(),
+                protocol: "socks5".into(),
+                name: "HK 1".into(),
+                region: "HK".into(),
+                ..Default::default()
+            },
+            ProxyNode {
+                id: "n2".into(),
+                subscription_id: "s".into(),
+                protocol: "socks5".into(),
+                name: "JP 1".into(),
+                region: "JP".into(),
+                ..Default::default()
+            },
+        ];
+        store.save(
+            CACHE,
+            &subscription::Cache::from([(
+                "s".into(),
+                subscription::CacheEntry {
+                    nodes,
+                    ..Default::default()
+                },
+            )]),
+        )?;
+        let mut c = CoreConfig::default();
+        c.default_channel.enabled = true;
+        c.subscriptions.push(SubscriptionSource {
+            id: "s".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        c.exits.push(ResidentialExit {
+            id: "exit".into(),
+            server: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        });
+        c.residential_channels.push(ResidentialChannelConfig {
+            id: "home".into(),
+            exit_id: "exit".into(),
+            enabled: true,
+            top_k_candidates: 1,
+            ..Default::default()
+        });
+        core.apply(c).await?;
+        core.start().await?;
+        core.active.samples.insert("n1".into(), 50);
+        core.active.samples.insert("n2".into(), 200);
+        core.publish(core.active.clone()).await?;
+        if let Some(ch) = core.status.residential_channels.iter_mut().find(|r| r.id == "home") {
+            ch.locked = false;
+        }
+        core.checks.insert("home".into(), (now() + 60, Some("chain-home-n1".into()), None));
+        core.active.samples.insert("n1".into(), 200);
+        core.active.samples.insert("n2".into(), 50);
+        let before_home = core.engine.active["home"].clone();
+        core.engine.events.clear();
+
+        core.install_rules(files(b"new")?).await?;
+        assert_eq!(core.engine.active["home"], before_home);
+        assert!(core.engine.events.iter().all(|e| e.ends_with(":default")));
+        assert!(
+            !core
+                .status
+                .residential_channels
+                .iter()
+                .find(|r| r.id == "home")
+                .unwrap()
+                .locked
+        );
+        assert!(core.checks.contains_key("home"));
+
+        // Direct residential-only MultiProcess without a default unit commits without touching home.
+        let mut res_only = core.active.config.clone();
+        res_only.default_channel.enabled = false;
+        res_only.residential_channels[0].transit = Transit::Direct;
+        core.apply(res_only).await?;
+        let home_direct = core.engine.active["home"].clone();
+        core.engine.events.clear();
+        core.install_rules(files(b"newest")?).await?;
+        assert!(core.engine.events.is_empty());
+        assert_eq!(core.engine.active["home"], home_direct);
         Ok(())
     }
 }

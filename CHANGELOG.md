@@ -15,6 +15,12 @@
 - 顶栏品牌标志接入 `degraded` 态并与系统托盘状态语义对齐。
 
 ### 修复
+- Windows 端启动 `mihomo.exe` 增加 `CREATE_NO_WINDOW`，消除空终端弹窗与关闭后自动重弹；剥离继承的 `CLASH_*` 覆盖环境变量并保留退出码与重启错误诊断。
+- Windows 端引入匿名 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）纳管 `mihomo` 子进程，防止主进程崩溃或强杀后残留孤儿进程；修正 `stop()` / `terminate()` 失败时的句柄丢失与错误吞没。
+- Windows 命名管道打开遇到 `ERROR_PIPE_BUSY` 时增加有界退避重试，避免并发测速被误判为节点失败。
+- 桌面端规则热更新仅替换 `default` 单元，避免因测速排序变化重启健康家宽通道；停止态禁止触发规则热更新启动内核。
+- 修复系统代理部分写入失败时回滚被跳过的问题；Windows CI 接入真实 `mihomo.exe` 集成测试。
+- 修复 Release 流水线中无签名稳定版演练（`publish_release=false`）在 `package` 阶段被误拒的矛盾，同时保持正式稳定版严禁 debug APK。
 - 启动、切换与停止时清理过期 `external-controller` Unix Socket 文件。
 - 修复 `scripts/check-public.sh` 中的 RFC 1918 私网段校验正则并补充常见令牌前缀检测。
 - 清理已移除服务端遗留的未使用界面词条。

@@ -120,6 +120,14 @@ jobs:
         run: |
           cargo test --locked -p vobo-core --lib
           cargo test --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib
+      - name: Test live mihomo (Windows)
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP "mihomo.exe"
+          ./scripts/fetch-mihomo.ps1 -Platform windows-amd64 -Output $bin
+          $env:MIHOMO_BIN = $bin
+          cargo test --locked -p vobo-core --test live
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   mobile-android:
     name: Android Client (ARM64)

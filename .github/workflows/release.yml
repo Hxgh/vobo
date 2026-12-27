@@ -440,6 +440,7 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          SHOULD_PUBLISH: ${{ needs.meta.outputs.should_publish }}
           REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -475,8 +476,9 @@ jobs:
           node --input-type=module - <<'JS'
           import fs from 'node:fs';
           import { createHash } from 'node:crypto';
-          const { TAG: tag, VERSION: version, PRERELEASE: prereleaseRaw, REPO_FULL: repo } = process.env;
+          const { TAG: tag, VERSION: version, PRERELEASE: prereleaseRaw, SHOULD_PUBLISH: shouldPublishRaw, REPO_FULL: repo } = process.env;
           const prerelease = prereleaseRaw === 'true';
+          const shouldPublish = shouldPublishRaw === 'true';
           const notes = (process.env.VOBO_CHANGELOG || '').trim();
           if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || tag !== 'v' + version) {
             throw new Error('Invalid release repository or version');
@@ -506,7 +508,7 @@ jobs:
           if (hasAndroidSigned === hasAndroidDebug) {
             throw new Error(`Expected either signed or debug Android APK, found: ${files.join(', ')}`);
           }
-          if (!prerelease && hasAndroidDebug) {
+          if (!prerelease && shouldPublish && hasAndroidDebug) {
             throw new Error('Stable releases cannot publish debug Android APK');
           }
           const compliance = [

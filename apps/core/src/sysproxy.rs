@@ -284,7 +284,12 @@ impl<S: SystemSettings> Guard<S> {
         self.store.save(SYSTEM, &b)?;
         self.backup = Some(b);
         if let Err(e) = self.settings.write(&next) {
-            self.restore()?;
+            if let Some(b) = &self.backup
+                && self.settings.write(&b.original).is_ok()
+            {
+                let _ = self.store.save(SYSTEM, &());
+                self.backup = None;
+            }
             return Err(e);
         }
         Ok(())
@@ -304,5 +309,56 @@ impl<S: SystemSettings> Guard<S> {
 impl<S: SystemSettings> Drop for Guard<S> {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct PartialFail {
+        state: Arc<Mutex<(Snapshot, bool)>>,
+    }
+    impl SystemSettings for PartialFail {
+        fn read(&self, _: Option<&str>) -> Result<Snapshot> {
+            Ok(self.state.lock().unwrap().0.clone())
+        }
+        fn write(&self, s: &Snapshot) -> Result<()> {
+            let mut g = self.state.lock().unwrap();
+            if g.1 {
+                g.1 = false;
+                // Simulate partial Windows registry update before ProxyEnable=1.
+                g.0.win_server = s.win_server.clone();
+                g.0.win_bypass = s.win_bypass.clone();
+                anyhow::bail!("partial write failure");
+            }
+            g.0 = s.clone();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn enable_restores_original_on_partial_write_failure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let original = Snapshot {
+            service: "Wi-Fi".into(),
+            win_enabled: Some(0),
+            win_server: Some("192.0.2.10:8080".into()),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new((original.clone(), true)));
+        let mut guard = Guard::new(
+            store.clone(),
+            PartialFail {
+                state: state.clone(),
+            },
+        )?;
+        assert!(guard.enable(17890).is_err());
+        assert_eq!(state.lock().unwrap().0, original);
+        assert!(guard.port().is_none());
+        assert!(store.load::<Option<Backup>>(SYSTEM)?.is_none());
+        Ok(())
     }
 }

@@ -1,5 +1,5 @@
 use crate::{compiler::ChannelUnit, controller::Controller};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -47,6 +47,8 @@ pub struct SubprocessEngine {
     binary: PathBuf,
     home: PathBuf,
     children: BTreeMap<String, Child>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 impl SubprocessEngine {
     pub fn new(binary: impl Into<PathBuf>, home: impl Into<PathBuf>) -> Self {
@@ -54,16 +56,51 @@ impl SubprocessEngine {
             binary: binary.into(),
             home: home.into(),
             children: BTreeMap::new(),
+            #[cfg(windows)]
+            job: None,
         }
     }
-    fn spawn(&self, dir: &Path, u: &ChannelUnit, validate: bool) -> Result<Child> {
+    #[cfg(windows)]
+    fn ensure_job(&mut self) -> Result<()> {
+        if self.job.is_none() {
+            self.job = Some(create_job()?);
+        }
+        Ok(())
+    }
+    fn spawn(&mut self, dir: &Path, u: &ChannelUnit, validate: bool) -> Result<Child> {
+        #[cfg(windows)]
+        self.ensure_job()?;
         std::fs::create_dir_all(dir)?;
         // Never persist rendered credentials or expose them in the command line.
         let cfg: serde_json::Value = serde_yaml_ng::from_str(&u.yaml)?;
         let mut cmd = Command::new(&self.binary);
+        // Strip mihomo env overrides so CLASH_CONFIG_STRING or controller overrides cannot bypass stdin config.
+        for key in [
+            "CLASH_HOME_DIR",
+            "CLASH_CONFIG_FILE",
+            "CLASH_CONFIG_STRING",
+            "CLASH_AGE_SECRET_KEY",
+            "CLASH_OVERRIDE_EXTERNAL_UI_DIR",
+            "CLASH_OVERRIDE_EXTERNAL_CONTROLLER",
+            "CLASH_OVERRIDE_EXTERNAL_CONTROLLER_TLS",
+            "CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX",
+            "CLASH_OVERRIDE_EXTERNAL_CONTROLLER_PIPE",
+            "CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK",
+            "CLASH_OVERRIDE_SECRET",
+            "CLASH_POST_UP",
+            "CLASH_POST_DOWN",
+        ] {
+            cmd.env_remove(key);
+        }
         // Local pipes bypass bearer authentication. Never fall back to mihomo's BU ACL.
+        // Hide the console subsystem window so Windows 11 does not pop up an empty terminal.
         #[cfg(windows)]
-        cmd.env("LISTEN_NAMEDPIPE_SDDL", pipe_sddl()?);
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.env("LISTEN_NAMEDPIPE_SDDL", pipe_sddl()?);
+        }
         if let Some(path) = cfg["rule-providers"]["geosite-cn"]["path"]
             .as_str()
             .and_then(|p| Path::new(p).parent())
@@ -80,13 +117,72 @@ impl SubprocessEngine {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = cmd.spawn()?;
-        if let Err(e) = child.stdin.take().unwrap().write_all(u.yaml.as_bytes()) {
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn mihomo (channel={})", u.id))?;
+        #[cfg(windows)]
+        if let Some(job) = self.job.as_ref()
+            && let Err(e) = assign_job(job, &child)
+        {
             let _ = terminate(&mut child);
-            return Err(e.into());
+            return Err(e.context(format!("channel={}", u.id)));
+        }
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = terminate(&mut child);
+            anyhow::bail!("missing mihomo stdin (channel={})", u.id);
+        };
+        if let Err(e) = stdin.write_all(u.yaml.as_bytes()) {
+            let _ = terminate(&mut child);
+            return Err(anyhow::Error::new(e)
+                .context(format!("write mihomo stdin config (channel={})", u.id)));
         }
         Ok(child)
     }
+}
+#[cfg(windows)]
+fn create_job() -> Result<std::os::windows::io::OwnedHandle> {
+    use std::{
+        io::Error,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr::{from_ref, null},
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    // SAFETY: null attributes/name create an anonymous non-inheritable job owned by OwnedHandle.
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct; zero-initialization is valid.
+    unsafe {
+        let raw = CreateJobObjectW(null(), null());
+        if raw.is_null() {
+            return Err(Error::last_os_error()).context("create windows job object");
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            from_ref(&info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            return Err(Error::last_os_error())
+                .context("configure windows job object kill-on-close");
+        }
+        Ok(job)
+    }
+}
+#[cfg(windows)]
+fn assign_job(job: &std::os::windows::io::OwnedHandle, child: &Child) -> Result<()> {
+    use std::{io::Error, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    // SAFETY: both handles remain open and valid for the duration of this call.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        return Err(Error::last_os_error()).context("assign mihomo to windows job object");
+    }
+    Ok(())
 }
 #[cfg(windows)]
 fn pipe_sddl() -> Result<String> {
@@ -160,7 +256,11 @@ fn terminate(child: &mut Child) -> Result<()> {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    let _ = child.kill();
+    if let Err(e) = child.kill()
+        && child.try_wait()?.is_none()
+    {
+        return Err(e.into());
+    }
     child.wait()?;
     Ok(())
 }
@@ -171,13 +271,18 @@ impl EngineAdapter for SubprocessEngine {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if let Some(status) = process.try_wait()? {
-                ensure!(status.success(), "mihomo rejected configuration");
+                ensure!(
+                    status.success(),
+                    "mihomo rejected configuration (channel={}, exit={:?})",
+                    u.id,
+                    status.code()
+                );
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         terminate(&mut process)?;
-        anyhow::bail!("validation timeout")
+        anyhow::bail!("validation timeout (channel={})", u.id)
     }
     fn start(&mut self, u: &ChannelUnit) -> Result<()> {
         self.stop(&u.id)?;
@@ -190,8 +295,9 @@ impl EngineAdapter for SubprocessEngine {
         Ok(())
     }
     fn stop(&mut self, id: &str) -> Result<()> {
-        if let Some(mut child) = self.children.remove(id) {
-            terminate(&mut child)?;
+        if let Some(child) = self.children.get_mut(id) {
+            terminate(child)?;
+            self.children.remove(id);
         }
         Ok(())
     }
@@ -250,5 +356,38 @@ impl EngineAdapter for MockEngine {
     }
     async fn healthy(&mut self, u: &ChannelUnit) -> bool {
         self.is_alive(&u.id) && !self.unhealthy.contains(&u.id) && !self.stalled.contains(&u.id)
+    }
+}
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    #[test]
+    fn job_object_kills_child_on_drop() -> Result<()> {
+        let job = create_job()?;
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Err(e) = assign_job(&job, &child) {
+            let _ = terminate(&mut child);
+            return Err(e);
+        }
+        assert!(child.try_wait()?.is_none(), "child should still be running");
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = terminate(&mut child);
+        anyhow::bail!("child survived job handle drop")
     }
 }
