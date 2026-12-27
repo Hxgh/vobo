@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
 ### 新增
 - 共享 Rust 核心（`vobo-core` / `vobo-proto`）：订阅双轨自举、动态地区筛选与同梯度稳态选优、节点固定、规则底包热更新、两段式完整链路编译、结构化 Fail-Closed 闭锁、双源 IP 核验、有序根因诊断、系统代理守卫、按需流量采集与 LKG 回滚。
 - 跨平台客户端（macOS 15+ Apple Silicon / Windows 10–11 x64 / Android 13+ ARM64）：共享 `packages/ui` 设计系统、离线本地二维码解码、原生托盘四态图标与 Android `VpnService`（Always-On + 快捷磁贴）。
