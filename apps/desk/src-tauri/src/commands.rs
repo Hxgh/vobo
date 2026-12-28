@@ -151,17 +151,21 @@ pub async fn install_update(app: AppHandle, state: State<'_, Desk>) -> Result<Up
     }
     let mut core = state.core.lock().await;
     let was_running = core.status().state != RunState::Stopped;
-    if let Err(e) = core.stop() {
-        state.closing.store(false, Ordering::Release);
-        return Err(e.to_string());
-    }
+    let stopped = core.stop();
     drop(core);
-    let result = update::install_update(&app, &state.updater).await;
-    if result.is_err() {
-        state.closing.store(false, Ordering::Release);
-        if was_running {
-            state.execute(CoreCommand::Start).await?;
+    let result = match stopped {
+        Ok(()) => update::install_update(&app, &state.updater).await,
+        Err(e) => Err(e.to_string()),
+    };
+    match &result {
+        Err(_) | Ok(UpdateState::Error { .. }) => {
+            state.closing.store(false, Ordering::Release);
+            if was_running {
+                state.execute(CoreCommand::Start).await?;
+            }
         }
+        Ok(UpdateState::RestartRequired { .. }) => state.closing.store(false, Ordering::Release),
+        _ => {}
     }
     result
 }

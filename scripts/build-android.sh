@@ -62,7 +62,7 @@ apk_root="src-tauri/gen/android/app/build/outputs/apk"
 if ! $is_debug && [[ -n "${VOBO_ANDROID_KEYSTORE:-}" ]]; then
   : "${VOBO_ANDROID_KEYSTORE_PASS:?需要 VOBO_ANDROID_KEYSTORE_PASS}"
   : "${VOBO_ANDROID_KEY_ALIAS:?需要 VOBO_ANDROID_KEY_ALIAS}"
-  export VOBO_ANDROID_KEY_PASS="${VOBO_ANDROID_KEY_PASS:-$VOBO_ANDROID_KEYSTORE_PASS}"
+  : "${VOBO_ANDROID_KEY_PASS:?需要 VOBO_ANDROID_KEY_PASS}"
   [[ -f "$VOBO_ANDROID_KEYSTORE" ]] || { echo "找不到 Android keystore: $VOBO_ANDROID_KEYSTORE" >&2; exit 1; }
   bt_dir="$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
   [[ -n "$bt_dir" && -x "$bt_dir/zipalign" && -x "$bt_dir/apksigner" ]] || {
@@ -73,7 +73,7 @@ if ! $is_debug && [[ -n "${VOBO_ANDROID_KEYSTORE:-}" ]]; then
   while IFS= read -r unsigned_apk; do
     signed_apk="${unsigned_apk%-unsigned.apk}.apk"
     aligned_apk="${unsigned_apk%-unsigned.apk}-aligned.apk"
-    "$bt_dir/zipalign" -f -P 16 4 "$unsigned_apk" "$aligned_apk"
+    "$bt_dir/zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
     "$bt_dir/apksigner" sign \
       --ks "$VOBO_ANDROID_KEYSTORE" \
       --ks-pass env:VOBO_ANDROID_KEYSTORE_PASS \

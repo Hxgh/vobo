@@ -116,13 +116,5 @@ html.is-fullscreen .kit-bar.topbar[data-mac] {
 .kit-update-btn .upd-glyph-check { opacity: 0; }
 .kit-update-btn.is-ready .upd-glyph-dl { opacity: 0; }
 .kit-update-btn.is-ready .upd-glyph-check { opacity: 1; }
-.kit-update-btn.is-paused { color: var(--warn); }
-.kit-update-btn.is-paused .kit-update-ring-fill { stroke: var(--warn); }
-.kit-update-btn.is-indeterminate .kit-update-ring,
-.kit-update-btn.is-installing .kit-update-ring {
-  animation: vobo-ring-spin 1.1s linear infinite;
-}
-@keyframes vobo-ring-spin {
-  from { transform: rotate(-90deg); }
-  to { transform: rotate(270deg); }
-}
+.kit-update-btn.is-downloading { --kit-tb-color: var(--kit-text); }
+.kit-update-btn.is-paused { --kit-tb-color: var(--kit-muted); }

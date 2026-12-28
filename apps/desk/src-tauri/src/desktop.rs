@@ -252,7 +252,9 @@ fn setup(
             bundle_id: Some(ID),
             expected_team_id: None,
             user_agent: concat!("vobo/", env!("CARGO_PKG_VERSION")),
-        }),
+        })
+        .with_minisign_pubkey(include_str!("../update.key.pub"))
+        .expect("valid embedded update public key"),
     });
     tray(app, &prefs, d.enabled, d.take_system_proxy)?;
     if lifecycle::show_on_launch(

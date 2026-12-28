@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "slug": "vobo",
+  "minisign": "required",
+  "pubkeyPath": "apps/desk/src-tauri/update.key.pub",
+  "versionFiles": [
+    { "path": "Cargo.toml", "type": "cargo_toml", "section": "workspace.package" },
+    { "path": "Cargo.lock", "type": "cargo_lock", "packages": ["vobo-core", "vobo-proto"] },
+    { "path": "apps/desk/src-tauri/Cargo.toml", "type": "cargo_toml", "section": "package" },
+    { "path": "apps/desk/src-tauri/Cargo.lock", "type": "cargo_lock", "packages": ["vobo-core", "vobo-proto", "vobo-desk"] },
+    { "path": "apps/desk/src-tauri/tauri.conf.json", "type": "json" }
+  ],
+  "artifacts": [
+    {
+      "pattern": "{slug}_{version}_windows-x64-setup.exe",
+      "platformKeys": ["windows-x86_64", "windows-x86_64-nsis"],
+      "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64.app.tar.gz",
+      "platformKeys": ["darwin-aarch64"],
+      "flavorGroup": "macos",
+      "flavor": "signed",
+      "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64.dmg",
+      "platformKeys": ["darwin-aarch64-dmg"],
+      "flavorGroup": "macos",
+      "flavor": "signed",
+      "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64-unsigned.app.tar.gz",
+      "platformKeys": ["darwin-aarch64-unsigned"],
+      "flavorGroup": "macos",
+      "flavor": "unsigned",
+      "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_macos-arm64-unsigned.dmg",
+      "platformKeys": ["darwin-aarch64-unsigned-dmg"],
+      "flavorGroup": "macos",
+      "flavor": "unsigned",
+      "minisign": true
+    },
+    {
+      "pattern": "{slug}_{version}_android-arm64.apk",
+      "platformKeys": ["android-aarch64"],
+      "minisign": false
+    }
+  ],
+  "extraAssets": ["vobo-{tag}-source.tar.gz", "vobo-{tag}-gpl-sources.tar.gz", "GPL-3.0.txt"]
+}

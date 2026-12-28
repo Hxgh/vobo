@@ -28,6 +28,35 @@ jobs:
           bash scripts/check-public.sh --tree "$archive"
       - name: Shell syntax
         run: for script in scripts/*.sh; do bash -n "$script"; done
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check out pinned tauri-kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Hxgh/tauri-kit
+          ref: 82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+          path: _tauri-kit
+          persist-credentials: false
+      - name: Check synced modules, icon and release.config.json
+        run: |
+          kit="_tauri-kit/.agents/skills/tauri-kit"
+          node "$kit/scripts/sync.mjs" check "$PWD/apps/desk/src-tauri/src/kit" --tracked --require-current
+          node "$kit/scripts/sync.mjs" check "$PWD/apps/desk/src/kit" --tracked --require-current
+          node "$kit/scripts/check-icon.mjs" apps/desk/src-tauri/icons/icon.ico
+          node --input-type=module - <<'JS'
+          import { readFileSync } from "node:fs";
+          import { validateConfig } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs";
+          import { readVersionFromSource } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-meta.mjs";
+          import { parseMinisignPubkey } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-verify.mjs";
+          const config = JSON.parse(readFileSync("release.config.json", "utf8"));
+          const versions = config.versionFiles.map(spec => readVersionFromSource(".", spec));
+          if (versions.length !== 5 || new Set(versions).size !== 1) throw Error("Inconsistent release versions");
+          if (config.minisign !== "required") throw Error("Desktop signatures must be required");
+          validateConfig(config, versions[0]);
+          parseMinisignPubkey(readFileSync(config.pubkeyPath, "utf8"));
+          JS
 
   rust:
     name: Rust Workspace

@@ -17,17 +17,9 @@ import {
   createSwitchControl,
   openSettingsModal,
 } from "@ui/settings.js";
-import {
-  formatBytes,
-  formatShortDate,
-  getUpdatePercent,
-  isActionableUpdateState,
-  renderReleaseNotes,
-  startUpdateLifecycle,
-} from "../kit/panel";
+import { startUpdateLifecycle } from "../kit/panel";
+import { RELEASES_PAGE_URL, updateDialog, updateLabels } from "./update";
 import type { Preferences, Text, Update, WindowSizeSnapshot } from "../model/types";
-
-const RELEASES_PAGE_URL = "https://github.com/Hxgh/vobo/releases";
 
 type Subscription = {
   id: string;
@@ -101,7 +93,7 @@ export function settings(
 ) {
   let prefs = initial;
   let state: Update = { status: "idle" };
-  let versionText = "—";
+  let versionText = "";
   let windowSize: WindowSizeSnapshot | null = null;
   let autostartSupported = true;
   let generalError = "";
@@ -114,15 +106,30 @@ export function settings(
   let dialogEl: HTMLDialogElement | null = null;
   let offSizeEvent: (() => void) | null = null;
 
+  const updates = updateDialog(t, () => versionText, setUpdate);
+
+  function setUpdate(next: Update) {
+    const changed = state.status !== next.status || state.version !== next.version;
+    state = next;
+    updates.update(next);
+    onUpdate?.(next);
+    if (changed) redrawOpen?.();
+  }
+
+  void getVersion().then((v) => {
+    versionText = v;
+    updates.render();
+    redrawOpen?.();
+  }).catch((e) => {
+    aboutError = String(e);
+    redrawOpen?.();
+  });
+
   const destroyUpdate = startUpdateLifecycle<Update>({
     getState: () => invoke("update_state"),
     check: (silent) => invoke("check_update", { silent }),
     subscribe: (cb) => listen<Update>("kit-update-state", (e) => cb(e.payload)),
-    onState: (next) => {
-      state = next;
-      onUpdate?.(next);
-      redrawOpen?.();
-    },
+    onState: setUpdate,
   });
 
   function syncWindowSizeDom(snap: WindowSizeSnapshot) {
@@ -150,17 +157,6 @@ export function settings(
     windowError = "";
     subError = "";
     policyError = "";
-    aboutError = "";
-
-    void getVersion()
-      .then((v) => {
-        versionText = v;
-        if (dialogEl === dialog) redrawOpen?.();
-      })
-      .catch((e) => {
-        aboutError = String(e);
-        if (dialogEl === dialog) redrawOpen?.();
-      });
 
     void invoke<WindowSizeSnapshot>("get_window_size")
       .then((snap) => {
@@ -844,109 +840,19 @@ export function settings(
     };
 
     const aboutSection = (redraw: () => void) => {
-      const percent = getUpdatePercent(state);
-      const action: Record<string, string> = {
-        available: "download_update",
-        paused: "download_update",
-        downloading: "pause_update",
-        ready: "install_update",
-        error:
-          state.stage === "install"
-            ? "install_update"
-            : state.stage === "download"
-              ? "download_update"
-              : "check_update",
-      };
-      const cmd = action[state.status] ?? "check_update";
-      const label =
-        cmd === "install_update"
-          ? "install"
-          : cmd === "pause_update"
-            ? "pause"
-            : state.status === "paused"
-              ? "resume"
-              : cmd;
-      const act = async (command: string) => {
-        aboutError = "";
-        try {
-          state = await invoke<Update>(command, command === "check_update" ? { silent: false } : {});
-          onUpdate?.(state);
-        } catch (e) {
-          aboutError = String(e);
-        }
-        redraw();
-      };
-
-      const progressBytes =
-        state.downloaded != null || state.total != null
-          ? `${formatBytes(state.downloaded) || "0 B"}${state.total ? " / " + formatBytes(state.total) : ""}`
-          : "";
-
-      let subText = "";
-      if (state.status === "idle") subText = t("update_not_checked");
-      else if (state.status === "checking") subText = t("checking");
-      else if (state.status === "up_to_date") subText = t("up_to_date");
-      else if (state.status === "available") {
-        subText = [t("update_available"), state.version, formatBytes(state.total), formatShortDate(state.pub_date)]
-          .filter(Boolean)
-          .join(" · ");
-      } else if (state.status === "downloading") {
-        subText = [t("downloading"), state.version, progressBytes, percent == null ? "" : percent + "%"]
-          .filter(Boolean)
-          .join(" · ");
-      } else if (state.status === "paused") {
-        subText = [t("pause"), state.version, progressBytes, percent == null ? "" : percent + "%"]
-          .filter(Boolean)
-          .join(" · ");
-      } else if (state.status === "ready") {
-        subText = [t("install"), state.version, formatBytes(state.size), formatShortDate(state.pub_date)]
-          .filter(Boolean)
-          .join(" · ");
-      } else if (state.status === "installing") {
-        subText = [t("installing"), state.version].filter(Boolean).join(" · ");
-      } else if (state.status === "restart_required") {
-        subText = [t("restart"), state.version].filter(Boolean).join(" · ");
-      } else if (state.status === "error") {
-        subText = [t("update_failed"), state.version, state.message].filter(Boolean).join(" · ");
-      }
-
-      const ctls = el("div", "settings-inline-actions settings-update-actions");
-      const primaryUpdate = ["available", "paused", "ready"].includes(state.status);
-      if (!["checking", "installing", "restart_required"].includes(state.status))
-        ctls.append(button(primaryUpdate ? "button primary" : "button", t(label), () => void act(cmd)));
-      if (isActionableUpdateState(state) && ["downloading", "paused", "ready"].includes(state.status))
-        ctls.append(button("button", t("cancel"), () => void act("cancel_update")));
-
-      const releaseUrl =
-        state.release_url && state.release_url.startsWith("https://github.com/Hxgh/vobo")
-          ? state.release_url
-          : RELEASES_PAGE_URL;
+      const canCheck = state.status === "idle" || state.status === "up_to_date";
+      const updateBtn = button("button", t(canCheck ? "check_update" : "update_details"), updates.open);
+      updateBtn.dataset.settingFocus = "open-update";
       const openReleaseBtn = button("button", "GitHub Releases", () => {
         aboutError = "";
-        void invoke("open_url", { url: releaseUrl }).catch((e) => {
+        void invoke("open_url", { url: RELEASES_PAGE_URL }).catch((e) => {
           aboutError = String(e);
           redraw();
         });
       });
       openReleaseBtn.dataset.settingFocus = "open-github";
 
-      const versionTitle = versionText === "—" ? t("brand") : `${t("brand")} v${versionText}`;
-      const extraNodes: HTMLElement[] = [];
-      if ((state.status === "available" || state.status === "ready") && state.notes !== undefined) {
-        const notesBody = el("div", "update-notes-body");
-        renderReleaseNotes(notesBody, state.notes, t("update_empty_notes"));
-        extraNodes.push(
-          el("div", "update-notes-panel", el("div", "settings-group-title", t("update_notes")), notesBody),
-        );
-      }
-      if (aboutError) extraNodes.push(noteBanner(aboutError, "is-bad"));
-      const note =
-        extraNodes.length === 1
-          ? extraNodes[0]
-          : extraNodes.length > 1
-            ? el("div", "stack", ...extraNodes)
-            : null;
-
+      const versionTitle = versionText ? `${t("brand")} v${versionText}` : t("brand");
       return {
         id: "about",
         label: t("about"),
@@ -955,11 +861,10 @@ export function settings(
           createSettingsItem({
             title: versionTitle,
             titleAttrs: { "data-app-version": "1" },
-            sub: subText,
-            monoSub: state.status === "downloading" || state.status === "paused",
+            sub: [t(updateLabels[state.status]), state.version].filter(Boolean).join(" · "),
             subAttrs: { "data-update-status": "1" },
             badSub: state.status === "error",
-            control: ctls,
+            control: updateBtn,
           }),
           createSettingsItem({
             title: t("about_release_page"),
@@ -968,7 +873,7 @@ export function settings(
             control: openReleaseBtn,
           }),
         ],
-        note,
+        note: aboutError ? noteBanner(aboutError, "is-bad") : null,
       };
     };
 
@@ -1037,10 +942,16 @@ export function settings(
 
   return {
     open,
-    refreshLanguage: () => redrawOpen?.(),
+    openUpdate: updates.open,
+    refreshLanguage: () => {
+      redrawOpen?.();
+      updates.render();
+      onUpdate?.(state);
+    },
     destroy: () => {
       detachSizeListener();
       destroyUpdate();
+      updates.destroy();
     },
   };
 }

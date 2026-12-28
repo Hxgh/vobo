@@ -47,7 +47,8 @@ async function boot() {
     () => workspace.recheck(),
     () => workspace.toggleCore(),
     () => workspace.diagnostics(),
-    (section) => dialog.open(section),
+    () => dialog.open(),
+    () => dialog.openUpdate(),
   );
   root.replaceChildren(header.bar, error, main);
   const winChrome = windowChrome(header.bar, i18n.t);

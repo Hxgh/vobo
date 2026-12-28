@@ -2171,6 +2171,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "minisign-verify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beec7eed7f5c4e28fcd0d431e33deda1cc005573e05cf652d00039e7a8877075"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4564,10 +4570,12 @@ name = "vobo-desk"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "dirs",
  "getrandom 0.4.4",
  "jni 0.21.1",
  "libloading 0.8.9",
+ "minisign-verify",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

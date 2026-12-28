@@ -9,6 +9,7 @@ mod kit {
     pub mod macos;
     pub mod shell;
     pub mod update;
+    pub mod update_verify;
     pub mod updater;
     pub mod window;
     pub mod windows;

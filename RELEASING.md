@@ -1,56 +1,41 @@
 # 发布指南
 
-发布由 `.github/workflows/release.yml` 驱动，覆盖 macOS 15+（Apple Silicon）、Windows 10/11（x64）与 Android 13+（ARM64）。工作流启用 `concurrency`（不取消进行中的发版）、最小权限、`persist-credentials: false` 与超时限制。
+伏波的 B+C 混合流程由 `.github/workflows/release.yml` 调度。原生构建和 GPL 合规归档留在本仓；版本判定与最终发布复用 `Hxgh/tauri-kit`。升级基座时将两个复用工作流、Android 校验器和 CI 检出地址一起固定到同一完整提交 SHA，并同步两端 kit。CI 检查同步记录、Windows 图标、内嵌公钥和 `release.config.json`。
 
-## 版本与校验规范
+## 版本与演练
 
-- 稳定版 tag：`vMAJOR.MINOR.PATCH`（如 `v0.1.1`）。
-- 预发布 tag：`vMAJOR.MINOR.PATCH-<prerelease>`（如 `v0.1.1-alpha.1`），标记 `prerelease: true` 且 `make_latest: false`，不会进入客户端稳定更新。
-- 正式发版前必须在本地同步修改以下 **5 个文件**的版本号，并提交到仓库（CI 严格校验一致，不再在流水线内改写版本文件，保持 `--locked` 可复现构建）：
-  - `Cargo.toml`（`[workspace.package].version`）
-  - `Cargo.lock`（`vobo-core`、`vobo-proto`）
-  - `apps/desk/src-tauri/Cargo.toml`（`[package].version`）
-  - `apps/desk/src-tauri/Cargo.lock`（`vobo-core`、`vobo-proto`、`vobo-desk`）
-  - `apps/desk/src-tauri/tauri.conf.json`（`version`）
-  - （`apps/desk/src-tauri/mobile/Cargo.toml` 为内部路径依赖插件，独立维护版本。）
-- 预发布版本不会触发上述版本一致性阻塞，但仍按内嵌版本号打包；由于更新器仅推送严格更高版本（`!prerelease && latest > current`），从预发布升级到同号正式版需手动下载安装。
+1. 在本地更新 `CHANGELOG.md` 及以下五处版本，提交后等 CI 通过。流水线不会改写版本文件：
+   - `Cargo.toml` 的 `workspace.package`、`Cargo.lock` 的 `vobo-core` 和 `vobo-proto`。
+   - `apps/desk/src-tauri/` 下的 `Cargo.toml`（package）、`Cargo.lock`（上述两包与 `vobo-desk`）和 `tauri.conf.json`。
+2. 稳定版使用 `vX.Y.Z`；预发布如 `vX.Y.Z-rc.1` 也校验版本，允许文件一致使用对应核心版本。预发布不设为 latest。发版前比对上次发布的 APK，确保 Android `versionCode` 严格递增；同一核心版本的预发布与正式版要特别注意，校验器默认只检查版本码有效性。
+3. 手动运行 Release，默认 `publish_release=false`，空 tag 生成 `vX.Y.Z-build.<run>`。检查各平台构建产物；无 Android 凭据时只验证 debug 构建，不上传 APK。演练不执行 finalize、不公开发布。
+4. 在通过检查的提交创建并推送版本 tag 会触发发布。手动公开发布必须填写已存在且指向当前提交的 tag。并发发布不自动取消，禁止移动 tag、覆盖草稿或已发布版本。
 
-## 签名 Secrets（无需付费开发者账号，严格全有或全无）
+## 三层信任与凭据
 
-参考 `fesen` / `jance` / `insen` 等开源客户端惯例，正式发版**不要求**付费 Apple / Google / Windows 开发者账号：
+无需付费开发者账号。先在 GitHub 启用 Immutable Releases，保护 `release` Environment，限制可部署的 tag/分支并设置审批。私钥和口令只放在该环境的 Secrets，不入仓、不放在构建日志中。
 
-- **Android 签名（离线自签 keystore）**：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS`（可选 `ANDROID_KEY_PASS`，缺省同 keystore 密码）。使用 JDK `keytool` 本地生成长期 PKCS12 证书并妥善离线备份（切勿入仓），即可稳定签名正式版 APK（`vobo_X.Y.Z_android-arm64.apk`），无需 Google Play 账号。仅配置部分直接失败；三项全无时仅允许预发布或 `publish_release=false` 的手动演练回退 `-debug` 包，稳定版正式发布缺失签名直接失败。
-- **macOS 签名（可选）**：`APPLE_SIGN_ID`、`APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`。三项全无时自动构建 `-unsigned` ad-hoc 包（正式发版同样允许，用户首次打开在「系统设置 → 隐私与安全性」中放行）；仅配置部分时工作流直接失败。
-- **macOS 公证（可选，依赖签名）**：`APPLE_ID`、`APPLE_APP_PASSWORD`、`APPLE_TEAM_ID`。与签名分离校验，仅配置部分或在未签名时配置公证凭据均直接失败。临时钥匙串通过 `if: always()` 清理。
-- **Windows**：未配置代码签名证书时发布未签名 NSIS 安装包，统一通过 `SHA256SUMS.txt` 校验完整性。
+1. **系统首次安装。** Windows 10/11 x64 默认为无 Authenticode 的 NSIS 安装包，可能出现 SmartScreen 提示。macOS 15+ Apple Silicon 默认从内到外 ad-hoc 签名并用 `codesign --verify --deep --strict` 检查，产物带 `-unsigned`；首次安装拖入「应用程序」，核验来源后可在「系统设置 → 隐私与安全性」选择「仍要打开」。更新签名不能替代系统签名。
+   - 可选 Apple 签名：`APPLE_SIGN_ID`、`APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`；可选公证：`APPLE_ID`、`APPLE_APP_PASSWORD`、`APPLE_TEAM_ID`。每组均要求 0 或 3 项，公证必须先配置签名。
+2. **应用更新。** 桌面强制 Minisign，公钥 `apps/desk/src-tauri/update.key.pub` 编译进客户端。仅 finalize 显式接收 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。下载、缓存复用及安装前均核对文件、摘要、签名及版本绑定，失败不降级。迁移时先发布含旧平台键与签名的兼容版，再发布内置公钥强制验签版，实测旧版跨版本升级。换钥时保留旧钥升级路径或提供可信手动安装说明。
+   - Android 13+ ARM64 使用独立、长期离线备份的 PKCS12 keystore，无需 Minisign。配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASS`（即使密码相同也要显式设置）。部分配置直接失败；任何公开发布（包括预发布）缺少任一项均失败。
+   - 顺序为 `zipalign -P 16 -f 4` → `apksigner sign` → `release-android.mjs`。对最终 APK 核验签名、固定证书 SHA-256、包名 `io.vobo.client`、非 debuggable、版本码、ZIP 对齐及 64 位原生库 ELF LOAD 段 16 KB 对齐；生成独立的 `android-meta` artifact。Android 侧载还受系统开发者验证政策限制。
+3. **完整性和溯源。** meta 后检查工作树和源码归档隐私，Windows、macOS、Android 并行构建。finalize 按配置选择一对同类型 macOS 产物，验证桌面签名，生成并复核摘要；公开仓通过 GitHub OIDC 生成构建证明。仅最终发布步骤可写仓库，串行核对远端 tag，上传草稿并逐项校验大小和摘要，公开前再次检查 tag，依据远端已发布稳定版确定 latest。
 
-## 发布步骤
+## 交付核对
 
-1. 更新上述 5 个版本文件与 `CHANGELOG.md`（将 `[Unreleased]` 整理到 `## [MAJOR.MINOR.PATCH]` 版本段）。发布说明按以下优先级提取：`CHANGELOG.md` 对应版本段 → annotated tag 说明 → 上一 tag 以来的提交标题。
-2. 确保本地与仓库安全门禁、测试全绿，并推送 `main` 等待 CI 全绿：
-   ```sh
-   bash scripts/check-public.sh && bash -n scripts/*.sh
-   cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets -- -D warnings
-   cargo test --locked --manifest-path apps/desk/src-tauri/Cargo.toml --lib
-   node --test packages/ui/ui.test.mjs && pnpm -C apps/desk build
-   ```
-3. 核对 `scripts/fetch-mihomo.{sh,ps1}`、`scripts/fetch-rules.{sh,ps1}`、`LICENSES/GPL-3.0.txt` 与 `THIRD_PARTY_NOTICES.md` 的锁定版本及许可说明一致。
-4. **演练（推荐）**：手动触发 `Release` 工作流（`publish_release` 默认 `false`；留空 `tag` 自动生成 `v<Cargo version>-build.<run>`），完成后下载 `release-bundle` artifact 核对产物与校验文件。
-5. **正式发版**：为已通过 CI 的提交创建 annotated tag 并单独推送：
-   ```sh
-   git tag -a vX.Y.Z -m "伏波 vX.Y.Z"
-   git push origin refs/tags/vX.Y.Z
-   ```
-   手动触发且勾选 `publish_release=true` 时，流水线要求 `tag` 已存在且解引用后与 `HEAD` 一致。
-6. `package` job 会严格校验恰好 7 个文件（Windows NSIS 安装包、macOS 成对的签名或 `-unsigned` 包、Android 正式或预发布 debug 包、以及 `vobo-<tag>-source.tar.gz` / `vobo-<tag>-gpl-sources.tar.gz` / `GPL-3.0.txt`），生成 `SHA256SUMS.txt` 与 `latest.json`，并执行 `sha256sum -c SHA256SUMS.txt` 自校验。
-7. `publish` job 会通过 `gh release view` 拒绝覆盖已有 Release，且仅在当前稳定 tag 大于所有现有稳定 tag 时设置 `make_latest: true`。已公开版本发现问题时应升补丁号发新版，不移动 tag 或覆盖资产。
+正常公开发布共 12 个附件：Windows NSIS、macOS 应用归档与 DMG、Android APK，三份桌面 `.sig`，`vobo-<tag>-source.tar.gz`、`vobo-<tag>-gpl-sources.tar.gz`、`GPL-3.0.txt`，以及 `SHA256SUMS.txt` 与 `latest.json`。核对上游版本、源码与 `THIRD_PARTY_NOTICES.md`。更新说明来自提交记录。
 
-## 产物与更新器契约
-
-`latest.json` 平台键：`windows-x86_64`、`darwin-aarch64` / `darwin-aarch64-unsigned`、`darwin-aarch64-dmg` / `darwin-aarch64-unsigned-dmg`、`android-aarch64` / `android-aarch64-debug`。
-
-本地 macOS 打包命令：
+`latest.json` 的 `platforms` 保留 `windows-x86_64`、`windows-x86_64-nsis` 和 `darwin-aarch64` / `darwin-aarch64-unsigned` 及对应 `-dmg` 键；Android 位于 `android.android-aarch64`。下载所有被列入摘要的文件后执行：
 
 ```sh
-bash scripts/build-macos.sh --unsigned --skip-install --dmg --out-dir dist-release --repo Hxgh/vobo --version 0.1.0
+sha256sum -c SHA256SUMS.txt
+gh attestation verify FILE --repo Hxgh/vobo --signer-workflow Hxgh/tauri-kit/.github/workflows/release-finalize.yml
+gh release verify-asset vX.Y.Z FILE --repo Hxgh/vobo
+```
+
+本地 macOS 打包：
+
+```sh
+bash scripts/build-macos.sh --unsigned --skip-install --dmg --out-dir dist-release --repo Hxgh/vobo --version 0.1.1
 ```

@@ -25,7 +25,8 @@ export function topbar(
   recheck: () => void,
   toggleCore: () => void,
   diagnostics: () => void,
-  settings?: (section?: string) => void,
+  settings: () => void,
+  openUpdate: () => void,
 ) {
   const mark = createBrandMark();
   const title = el("strong");
@@ -60,22 +61,20 @@ export function topbar(
   dlGlyph.classList.add("upd-glyph-dl");
   const checkGlyph = icon("check");
   checkGlyph.classList.add("upd-glyph-check");
-  const updateBtn = el("button", "kit-icon-btn kit-update-btn") as HTMLButtonElement;
+  const updateBtn = el("button", "kit-icon-btn kit-update-btn ghost") as HTMLButtonElement;
   updateBtn.type = "button";
   updateBtn.title = t("update_available");
   updateBtn.setAttribute("aria-label", t("update_available"));
-  updateBtn.addEventListener("click", () => settings?.("about"));
+  updateBtn.addEventListener("click", openUpdate);
   updateBtn.append(dlGlyph, checkGlyph, ring, updateDot);
   updateBtn.hidden = true;
   ring.style.display = "none";
   updateDot.hidden = true;
 
-  const settingsBtn = makeToolbarButton("settings", t("settings"), () => settings?.());
-  if (settings) {
-    const sep = el("span", "kit-bar-sep");
-    sep.setAttribute("aria-hidden", "true");
-    tools.append(sep, updateBtn, settingsBtn);
-  }
+  const settingsBtn = makeToolbarButton("settings", t("settings"), settings);
+  const sep = el("span", "kit-bar-sep");
+  sep.setAttribute("aria-hidden", "true");
+  tools.append(sep, updateBtn, settingsBtn);
 
   const bar = el("header", "kit-bar topbar", el("div", "kit-brand", mark.el, title), tools);
   bar.setAttribute("data-tauri-drag-region", "");
@@ -85,7 +84,6 @@ export function topbar(
 
   function setUpdate(next: Update) {
     lastUpdate = next;
-    if (!settings) return;
     const actionable = isActionableUpdateState(next);
     updateBtn.hidden = !actionable;
     if (!actionable) return;
@@ -93,8 +91,8 @@ export function topbar(
     const labelKey: Record<string, string> = {
       available: "update_available",
       downloading: "downloading",
-      paused: "pause",
-      ready: "install",
+      paused: "update_paused",
+      ready: "update_ready",
       installing: "installing",
       restart_required: "restart",
       error: "update_failed",
@@ -106,9 +104,10 @@ export function topbar(
     updateBtn.setAttribute("aria-label", text);
     const isInstalling = next.status === "installing";
     const isDownloading = next.status === "downloading";
-    const isIndeterminate = (isDownloading || isInstalling) && percent === null;
+    const isIndeterminate = isDownloading && percent === null;
     updateBtn.classList.toggle("is-ready", ["ready", "installing", "restart_required"].includes(next.status));
     updateBtn.classList.toggle("is-installing", isInstalling);
+    updateBtn.classList.toggle("is-downloading", isDownloading);
     updateBtn.classList.toggle("is-indeterminate", isIndeterminate);
     updateBtn.classList.toggle("is-paused", next.status === "paused");
     updateBtn.classList.toggle("is-error", next.status === "error");
@@ -151,11 +150,9 @@ export function topbar(
     diagBtn.classList.toggle("has-issue", Boolean(hasIssue));
     diagDot.hidden = !hasIssue;
 
-    if (settings) {
-      settingsBtn.title = t("settings");
-      settingsBtn.setAttribute("aria-label", t("settings"));
-      setUpdate(lastUpdate);
-    }
+    settingsBtn.title = t("settings");
+    settingsBtn.setAttribute("aria-label", t("settings"));
+    setUpdate(lastUpdate);
   }
 
   return { bar, draw, setUpdate };

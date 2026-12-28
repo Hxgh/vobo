@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
+    "typecheck": "pnpm check",
     "build": "tsc --noEmit && vite build",
     "dev": "vite"
   },

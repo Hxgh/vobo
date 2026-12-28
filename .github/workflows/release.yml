@@ -25,150 +25,43 @@ permissions:
 
 jobs:
   meta:
-    name: Prepare Metadata
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+    with:
+      config_path: release.config.json
+      tag: ${{ inputs.tag }}
+      publish_release: ${{ inputs.publish_release || false }}
+
+  check:
+    name: Safety & source compliance
+    needs: meta
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    outputs:
-      tag: ${{ steps.info.outputs.tag }}
-      version: ${{ steps.info.outputs.version }}
-      bundle_version: ${{ steps.info.outputs.bundle_version }}
-      prerelease: ${{ steps.info.outputs.prerelease }}
-      make_latest: ${{ steps.info.outputs.make_latest }}
-      should_publish: ${{ steps.info.outputs.should_publish }}
-      repo: ${{ steps.info.outputs.repo }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
-          fetch-tags: true
           persist-credentials: false
-      - name: Safety gate
+      - name: Check working tree and release archive
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
           set -euo pipefail
           bash scripts/check-public.sh
           archive="$(mktemp -d)"
           trap 'rm -rf "${archive:?}"' EXIT
-          git archive HEAD | tar -x -C "$archive"
-          bash scripts/check-public.sh --tree "$archive"
-      - name: Validate tag, version manifests and release metadata
-        id: info
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          RUN_NUMBER: ${{ github.run_number }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
-        run: |
-          set -euo pipefail
-          repo_lower="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            tag="$REF_NAME"
-          elif [[ -n "$INPUT_TAG" ]]; then
-            tag="$INPUT_TAG"
-          else
-            pkg_ver="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-            tag="v${pkg_ver}-build.${RUN_NUMBER}"
-          fi
-          version="${tag#v}"
-          number='(0|[1-9][0-9]*)'
-          pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          if [[ ! "$tag" =~ ^v$number\.$number\.$number(-$pre(\.$pre)*)?$ ]]; then
-            echo "::error::Expected vMAJOR.MINOR.PATCH with optional prerelease: $tag"
-            exit 1
-          fi
-          should_publish="true"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_RELEASE" != "true" ]]; then
-            should_publish="false"
-          fi
-          head_sha="$(git rev-parse HEAD)"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$should_publish" == "true" ]]; then
-            if ! tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}" 2>/dev/null)"; then
-              echo "::error::Publishing manually requires existing tag refs/tags/${tag}"
-              exit 1
-            fi
-            if [[ "$tag_sha" != "$head_sha" ]]; then
-              echo "::error::Tag ${tag} (${tag_sha}) does not match checked out commit (${head_sha})"
-              exit 1
-            fi
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
-            if tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}" 2>/dev/null)"; then
-              if [[ "$tag_sha" != "$head_sha" ]]; then
-                echo "::error::Tag ${tag} already exists and points to ${tag_sha}, not ${head_sha}"
-                exit 1
-              fi
-            fi
-          fi
-          bundle_version="$version"
-          prerelease="false"
-          if [[ "$tag" == *-* ]]; then
-            prerelease="true"
-            bundle_version=""
-          fi
-          if [[ -n "$bundle_version" ]]; then
-            VERSION="$bundle_version" node --input-type=module - <<'JS'
-          import fs from 'node:fs';
-          const expected = process.env.VERSION;
-          const matchPkg = (file, name) => {
-            const text = fs.readFileSync(file, 'utf8');
-            const re = new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]+)"`);
-            return re.exec(text)?.[1];
-          };
-          const checks = [
-            ['Cargo.toml', fs.readFileSync('Cargo.toml', 'utf8').match(/^version\s*=\s*"([^"]+)"/m)?.[1]],
-            ['Cargo.lock (vobo-core)', matchPkg('Cargo.lock', 'vobo-core')],
-            ['Cargo.lock (vobo-proto)', matchPkg('Cargo.lock', 'vobo-proto')],
-            ['apps/desk/src-tauri/Cargo.toml', fs.readFileSync('apps/desk/src-tauri/Cargo.toml', 'utf8').match(/^version\s*=\s*"([^"]+)"/m)?.[1]],
-            ['apps/desk/src-tauri/Cargo.lock (vobo-core)', matchPkg('apps/desk/src-tauri/Cargo.lock', 'vobo-core')],
-            ['apps/desk/src-tauri/Cargo.lock (vobo-proto)', matchPkg('apps/desk/src-tauri/Cargo.lock', 'vobo-proto')],
-            ['apps/desk/src-tauri/Cargo.lock (vobo-desk)', matchPkg('apps/desk/src-tauri/Cargo.lock', 'vobo-desk')],
-            ['apps/desk/src-tauri/tauri.conf.json', JSON.parse(fs.readFileSync('apps/desk/src-tauri/tauri.conf.json', 'utf8')).version],
-          ];
-          for (const [file, actual] of checks) {
-            if (actual !== expected) {
-              throw new Error(`${file} version (${actual}) does not match release tag (${expected})`);
-            }
-          }
-          JS
-          fi
-          make_latest="$(TAG="$tag" PRERELEASE="$prerelease" node --input-type=module - <<'JS'
-          import { execFileSync } from 'node:child_process';
-          if (process.env.PRERELEASE === 'true') {
-            console.log('false');
-            process.exit(0);
-          }
-          const parse = (raw) => {
-            const m = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(raw.trim());
-            return m ? m.slice(1).map(Number) : null;
-          };
-          const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-          const current = parse(process.env.TAG);
-          if (!current) {
-            console.log('false');
-            process.exit(0);
-          }
-          const tags = execFileSync('git', ['tag', '-l', 'v*'], { encoding: 'utf8' })
-            .split('\n')
-            .filter(Boolean)
-            .filter((t) => t !== process.env.TAG)
-            .map(parse)
-            .filter(Boolean);
-          console.log(tags.every((other) => cmp(current, other) > 0) ? 'true' : 'false');
-          JS
-          )"
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "bundle_version=$bundle_version"
-            echo "prerelease=$prerelease"
-            echo "make_latest=$make_latest"
-            echo "should_publish=$should_publish"
-            echo "repo=$repo_lower"
-          } >> "$GITHUB_OUTPUT"
+          mkdir dist-release
+          git archive --format=tar.gz --prefix="vobo-${TAG}-source/" -o "dist-release/vobo-${TAG}-source.tar.gz" HEAD
+          tar -xzf "dist-release/vobo-${TAG}-source.tar.gz" -C "$archive"
+          bash scripts/check-public.sh --tree "$archive/vobo-${TAG}-source"
+          cp LICENSES/GPL-3.0.txt dist-release/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-compliance
+          path: dist-release/*
+          if-no-files-found: error
 
   desktop-windows:
     name: Windows Client (x64)
-    needs: meta
+    needs: [meta, check]
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -215,7 +108,7 @@ jobs:
 
   desktop-macos:
     name: macOS Client (Apple Silicon)
-    needs: meta
+    needs: [meta, check]
     runs-on: macos-15
     timeout-minutes: 35
     steps:
@@ -300,9 +193,12 @@ jobs:
 
   mobile-android:
     name: Android Client (ARM64)
-    needs: meta
+    needs: [meta, check]
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      REPO: ${{ needs.meta.outputs.repo }}
+      VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -337,45 +233,62 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desk/pnpm-lock.yaml
       - name: Build Android APK
+        id: apk
         env:
-          REPO: ${{ needs.meta.outputs.repo }}
-          VERSION: ${{ needs.meta.outputs.version }}
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
-          mkdir -p dist-release
-          apk_dir="apps/desk/src-tauri/gen/android/app/build/outputs/apk"
-          has_sign=0
-          [[ -n "$ANDROID_KEYSTORE_BASE64" ]] && has_sign=$((has_sign + 1)) || true
-          [[ -n "$ANDROID_KEYSTORE_PASS" ]] && has_sign=$((has_sign + 1)) || true
-          [[ -n "$ANDROID_KEY_ALIAS" ]] && has_sign=$((has_sign + 1)) || true
-          if [[ "$has_sign" -eq 3 ]]; then
-            ks="$RUNNER_TEMP/release.jks"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks"
-            export VOBO_ANDROID_KEYSTORE="$ks"
-            export VOBO_ANDROID_KEYSTORE_PASS="$ANDROID_KEYSTORE_PASS"
-            export VOBO_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            export VOBO_ANDROID_KEY_PASS="${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}"
-            bash scripts/build-android.sh --target aarch64
-            apk_path="$(find "$apk_dir" -type f -name '*-release.apk' | sort | head -n 1)"
-            [[ -n "$apk_path" ]] || { echo "Signed release APK not found" >&2; exit 1; }
-            cp "$apk_path" "dist-release/${REPO}_${VERSION}_android-arm64.apk"
-          elif [[ "$has_sign" -ne 0 ]]; then
-            echo "::error::Incomplete Android signing secrets configured (need ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASS, and ANDROID_KEY_ALIAS)"
-            exit 1
-          elif [[ "${{ needs.meta.outputs.prerelease }}" == "true" || "${{ needs.meta.outputs.should_publish }}" != "true" ]]; then
+          count=0
+          for part in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASS"; do
+            if [[ -n "$part" ]]; then count=$((count + 1)); fi
+          done
+          if [[ "$count" -eq 0 && "$PUBLISH_RELEASE" == "false" ]]; then
             bash scripts/build-android.sh --debug --target aarch64
-            apk_path="$(find "$apk_dir" -type f -name '*-debug.apk' | sort | head -n 1)"
-            [[ -n "$apk_path" ]] || { echo "Debug APK not found" >&2; exit 1; }
-            cp "$apk_path" "dist-release/${REPO}_${VERSION}_android-arm64-debug.apk"
-          else
-            echo "::error::Stable published releases require Android signing secrets; refusing debug APK fallback."
+            exit 0
+          fi
+          if [[ "$count" -ne 4 ]]; then
+            echo "::error::All four Android signing secrets are required for any publication, including prereleases."
             exit 1
           fi
+
+          ks="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$ks"' EXIT
+          (umask 077; printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ks")
+          unset ANDROID_KEYSTORE_BASE64
+          export VOBO_ANDROID_KEYSTORE="$ks"
+          export VOBO_ANDROID_KEYSTORE_PASS="$ANDROID_KEYSTORE_PASS"
+          export VOBO_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          export VOBO_ANDROID_KEY_PASS="$ANDROID_KEY_PASS"
+          bash scripts/build-android.sh --target aarch64
+          shopt -s globstar nullglob
+          apks=(apps/desk/src-tauri/gen/android/app/build/outputs/apk/**/*-release.apk)
+          [[ ${#apks[@]} -eq 1 ]] || { echo "::error::Expected exactly one signed release APK"; exit 1; }
+          mkdir dist-release
+          cp "${apks[0]}" "dist-release/${REPO}_${VERSION}_android-arm64.apk"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - name: Check out pinned tauri-kit
+        if: steps.apk.outputs.signed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Hxgh/tauri-kit
+          ref: 82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+          path: _tauri-kit
+          persist-credentials: false
+      - name: Verify APK identity, signature, manifest and 16 KB ZIP/ELF alignment
+        if: steps.apk.outputs.signed == 'true'
+        run: |
+          mkdir android-meta
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
+            --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
+            --expected-package io.vobo.client \
+            --expected-cert-sha256 beb657ca66f47134d7eda5814f76c5afd11ff38ae434551a220636a26eed1b83 \
+            --require-native-libs --out android-meta/android-meta.json
       - name: Bundle GPL-3.0 corresponding upstream sources
+        if: steps.apk.outputs.signed == 'true'
         env:
           TAG: ${{ needs.meta.outputs.tag }}
         run: |
@@ -403,229 +316,32 @@ jobs:
           cp -R "$gpl_stage/tmp-gomod/cache/download" "$pkg_dir/go-mod-cache/"
           tar -C "$gpl_stage" -czf "dist-release/vobo-${TAG}-gpl-sources.tar.gz" "vobo-${TAG}-gpl-sources"
           test -s "dist-release/vobo-${TAG}-gpl-sources.tar.gz"
-      - name: Cleanup keystore
-        if: always()
-        run: rm -f "$RUNNER_TEMP/release.jks"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.apk.outputs.signed == 'true'
         with:
           name: release-android
           path: dist-release/*
           if-no-files-found: error
-
-  package:
-    name: Package checksums and manifest
-    needs: [meta, desktop-windows, desktop-macos, mobile-android]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: release-*
-          path: dist-release
-          merge-multiple: true
-      - name: Archive Vobo repository source and GPL-3.0 license
-        env:
-          TAG: ${{ needs.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          git archive --format=tar.gz --prefix="vobo-${TAG}-source/" -o "dist-release/vobo-${TAG}-source.tar.gz" HEAD
-          cp LICENSES/GPL-3.0.txt dist-release/GPL-3.0.txt
-      - name: Generate checksums, latest.json & release notes
-        env:
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
-          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
-          SHOULD_PUBLISH: ${{ needs.meta.outputs.should_publish }}
-          REPO_FULL: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          changelog="$(node --input-type=module - <<'JS'
-          import fs from 'node:fs';
-          const ver = process.env.VERSION || '';
-          const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const text = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
-          const re = new RegExp(`^## \\[${escaped}\\](?:\\s.*)?$`, 'm');
-          const m = re.exec(text);
-          if (m) {
-            const rest = text.slice(m.index + m[0].length).replace(/^\r?\n/, '');
-            const next = rest.search(/^## \[/m);
-            const section = (next === -1 ? rest : rest.slice(0, next)).trim();
-            if (section) process.stdout.write(section);
-          }
-          JS
-          )"
-          if [[ -z "$changelog" ]]; then
-            changelog="$(git tag -l --format='%(contents)' "$TAG" | sed '/./,$!d')"
-          fi
-          if [[ -z "$changelog" ]]; then
-            prev_tag="$(git tag -l 'v*' --merged HEAD --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
-            if [[ -n "$prev_tag" ]]; then
-              changelog="$(git log --no-merges --pretty=format:'- %s' "${prev_tag}..HEAD" | head -n 40 || true)"
-            else
-              changelog="- 详见仓库 CHANGELOG.md"
-            fi
-          fi
-          export VOBO_CHANGELOG="$changelog"
-
-          cd dist-release
-          node --input-type=module - <<'JS'
-          import fs from 'node:fs';
-          import { createHash } from 'node:crypto';
-          const { TAG: tag, VERSION: version, PRERELEASE: prereleaseRaw, SHOULD_PUBLISH: shouldPublishRaw, REPO_FULL: repo } = process.env;
-          const prerelease = prereleaseRaw === 'true';
-          const shouldPublish = shouldPublishRaw === 'true';
-          const notes = (process.env.VOBO_CHANGELOG || '').trim();
-          if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || tag !== 'v' + version) {
-            throw new Error('Invalid release repository or version');
-          }
-          const prefix = repo.split('/')[1].toLowerCase() + '_' + version;
-          const files = fs.readdirSync('.').sort();
-          if (files.length !== 7) {
-            throw new Error(`Expected exactly 7 release artifacts (4 installers + 3 compliance files), found ${files.length}: ${files.join(', ')}`);
-          }
-          const macSigned = [
-            [`${prefix}_macos-arm64.app.tar.gz`, ['darwin-aarch64']],
-            [`${prefix}_macos-arm64.dmg`, ['darwin-aarch64-dmg']],
-          ];
-          const macUnsigned = [
-            [`${prefix}_macos-arm64-unsigned.app.tar.gz`, ['darwin-aarch64-unsigned']],
-            [`${prefix}_macos-arm64-unsigned.dmg`, ['darwin-aarch64-unsigned-dmg']],
-          ];
-          const hasMacSigned = files.includes(macSigned[0][0]) && files.includes(macSigned[1][0]);
-          const hasMacUnsigned = files.includes(macUnsigned[0][0]) && files.includes(macUnsigned[1][0]);
-          if (hasMacSigned === hasMacUnsigned) {
-            throw new Error(`Expected either signed or unsigned macOS artifact pair, found: ${files.join(', ')}`);
-          }
-          const androidSigned = [`${prefix}_android-arm64.apk`, ['android-aarch64']];
-          const androidDebug = [`${prefix}_android-arm64-debug.apk`, ['android-aarch64-debug']];
-          const hasAndroidSigned = files.includes(androidSigned[0]);
-          const hasAndroidDebug = files.includes(androidDebug[0]);
-          if (hasAndroidSigned === hasAndroidDebug) {
-            throw new Error(`Expected either signed or debug Android APK, found: ${files.join(', ')}`);
-          }
-          if (!prerelease && shouldPublish && hasAndroidDebug) {
-            throw new Error('Stable releases cannot publish debug Android APK');
-          }
-          const compliance = [
-            `vobo-${tag}-source.tar.gz`,
-            `vobo-${tag}-gpl-sources.tar.gz`,
-            'GPL-3.0.txt',
-          ];
-          const expectedInstallers = [
-            [`${prefix}_windows-x64-setup.exe`, ['windows-x86_64']],
-            ...(hasMacSigned ? macSigned : macUnsigned),
-            hasAndroidSigned ? androidSigned : androidDebug,
-          ];
-          const expectedNames = [
-            ...expectedInstallers.map(([name]) => name),
-            ...compliance,
-          ].sort();
-          if (JSON.stringify(files) !== JSON.stringify(expectedNames)) {
-            throw new Error(`Artifact mismatch. Expected: ${expectedNames.join(', ')}; got: ${files.join(', ')}`);
-          }
-          const platforms = {};
-          const sums = [];
-          const hashFile = async (name) => {
-            const stat = fs.lstatSync(name);
-            if (!stat.isFile() || stat.size <= 0) {
-              throw new Error(`Invalid or empty release artifact: ${name}`);
-            }
-            const hash = createHash('sha256');
-            for await (const chunk of fs.createReadStream(name)) hash.update(chunk);
-            return { sha256: hash.digest('hex'), size: stat.size };
-          };
-          for (const [name, keys] of expectedInstallers) {
-            const { sha256, size } = await hashFile(name);
-            sums.push(`${sha256}  ${name}`);
-            const url = `https://github.com/${repo}/releases/download/${tag}/${name}`;
-            for (const key of keys) platforms[key] = { url, sha256, size };
-          }
-          for (const name of compliance) {
-            const { sha256 } = await hashFile(name);
-            sums.push(`${sha256}  ${name}`);
-          }
-          const manifest = {
-            version,
-            tag,
-            pub_date: new Date().toISOString(),
-            notes,
-            url: `https://github.com/${repo}/releases/tag/${tag}`,
-            platforms,
-          };
-          fs.writeFileSync('SHA256SUMS.txt', sums.join('\n') + '\n');
-          fs.writeFileSync('latest.json', JSON.stringify(manifest, null, 2) + '\n');
-          const macLabel = hasMacSigned
-            ? `\`${prefix}_macos-arm64.dmg\` / \`${prefix}_macos-arm64.app.tar.gz\``
-            : `\`${prefix}_macos-arm64-unsigned.dmg\` / \`${prefix}_macos-arm64-unsigned.app.tar.gz\`（ad-hoc 签名，首次打开请在系统设置 → 隐私与安全性中放行）`;
-          const androidLabel = hasAndroidSigned
-            ? `\`${prefix}_android-arm64.apk\`（正式签名包）`
-            : `\`${prefix}_android-arm64-debug.apk\`（调试包）`;
-          const body = [
-            `## 伏波 ${tag}`,
-            '',
-            '### 下载产物',
-            '',
-            `- **Windows 10/11 (x64)**：\`${prefix}_windows-x64-setup.exe\`（NSIS）`,
-            `- **macOS 15+ (Apple Silicon)**：${macLabel}`,
-            `- **Android 13+ (ARM64)**：${androidLabel}`,
-            '',
-            '下载后请按 `SHA256SUMS.txt` 核对校验值。' +
-              (prerelease ? '预发布版本内嵌版本号不含后缀，升级至同号正式版请手动下载安装。' : ''),
-            '',
-            `开源合规：随附 \`vobo-${tag}-source.tar.gz\`、\`vobo-${tag}-gpl-sources.tar.gz\` 与 \`GPL-3.0.txt\`。`,
-            '',
-            '## 更新内容',
-            notes,
-            '',
-          ].join('\n');
-          fs.writeFileSync('../release-notes.md', body);
-          JS
-
-          sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.apk.outputs.signed == 'true'
         with:
-          name: release-bundle
-          path: |
-            dist-release/*
-            release-notes.md
+          name: android-meta
+          path: android-meta/android-meta.json
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
-    needs: [meta, package]
-    if: github.event_name == 'push' || inputs.publish_release
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  finalize:
+    needs: [meta, check, desktop-windows, desktop-macos, mobile-android]
+    if: needs.meta.outputs.publish_release == 'true'
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
     permissions:
       contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-bundle
-          path: bundle
-      - name: Refuse overwriting existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::Release $TAG already exists. Bump version instead of overwriting published assets."
-            exit 1
-          fi
-      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
-        with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          name: ${{ needs.meta.outputs.tag }}
-          prerelease: ${{ needs.meta.outputs.prerelease }}
-          make_latest: ${{ needs.meta.outputs.make_latest }}
-          target_commitish: ${{ github.sha }}
-          fail_on_unmatched_files: true
-          body_path: bundle/release-notes.md
-          files: bundle/dist-release/*
+      id-token: write
+      attestations: write
+    with:
+      config_path: release.config.json
+      tag: ${{ needs.meta.outputs.tag }}
+      version: ${{ needs.meta.outputs.version }}
+      android_meta_artifact: "android-meta"
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

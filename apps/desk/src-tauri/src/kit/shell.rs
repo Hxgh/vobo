@@ -473,6 +473,8 @@ impl ShellState {
     }
 
     pub fn handle_run_event(self: &Arc<Self>, app: &AppHandle, event: &RunEvent) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = app;
         match event {
             RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none()
