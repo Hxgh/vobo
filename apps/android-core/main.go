@@ -221,7 +221,11 @@ func VoboValidate(yaml *C.vobo_char) (result *C.char) {
 	if yaml == nil {
 		return cErr(errors.New("yaml is null"))
 	}
-	if _, err := executor.ParseWithBytes([]byte(C.GoString((*C.char)(unsafe.Pointer(yaml))))); err != nil {
+	cfg, err := executor.ParseWithBytes([]byte(C.GoString((*C.char)(unsafe.Pointer(yaml)))))
+	if err != nil {
+		return cErr(err)
+	}
+	if err := verifyAndBindDnsProxies(cfg); err != nil {
 		return cErr(err)
 	}
 	return nil
@@ -241,6 +245,9 @@ func applyWithFd(cfg *config.Config, tunFd int, reloadOnly bool) error {
 	if err := validateTunState(activeDupedFd, tunFd, reloadOnly); err != nil {
 		return err
 	}
+	if err := verifyAndBindDnsProxies(cfg); err != nil {
+		return err
+	}
 	dupedThisCall := false
 	if !reloadOnly {
 		duped, err := syscall.Dup(tunFd)
@@ -255,10 +262,15 @@ func applyWithFd(cfg *config.Config, tunFd int, reloadOnly bool) error {
 	cfg.General.Tun.FileDescriptor = activeDupedFd
 	cfg.General.Tun.AutoRoute = false
 	cfg.General.Tun.AutoDetectInterface = false
+	cfg.General.Tun.DisableICMPForwarding = true
 	// Upstream derives Inet4Address from the fake-IP range even in redir-host mode.
 	cfg.General.Tun.Inet4Address = []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}
 	if reloadOnly {
+		dns.FlushCacheWithDefaultResolver()
+		closeActiveConnections()
 		executor.ApplyConfig(cfg, true)
+		dns.FlushCacheWithDefaultResolver()
+		closeActiveConnections()
 	} else {
 		hub.ApplyConfig(cfg)
 	}

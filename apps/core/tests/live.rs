@@ -71,8 +71,13 @@ async fn upstream_cold_start() -> Result<()> {
         Compiler::new(tmp.path(), Topology::MultiProcess).compile(&c, &[], &Default::default())?;
     assert!(engine.start(&blocked[0]).is_err());
     drop((a, b));
-    for t in [Topology::SingleInstance, Topology::MultiProcess] {
-        let mut units = Compiler::new(tmp.path(), t).compile(&c, &[], &Default::default())?;
+    let mut single_res = c.clone();
+    single_res.default_channel.enabled = false;
+    for (t, cfg_ref) in [
+        (Topology::SingleInstance, &single_res),
+        (Topology::MultiProcess, &c),
+    ] {
+        let mut units = Compiler::new(tmp.path(), t).compile(cfg_ref, &[], &Default::default())?;
         for u in &mut units {
             // Validate the actual Android configuration but never establish a
             // device-wide tunnel on the desktop running the listener tests.

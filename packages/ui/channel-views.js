@@ -328,6 +328,7 @@ export function createDefaultChannelCard(opts) {
     onCopy,
     onNotify,
     systemProxy = false,
+    systemProxyActive = false,
     onSystemProxy,
   } = opts;
   const effectiveChannel = coreStopped ? { ...channel, running: false, locked: false, state: "idle" } : channel;
@@ -436,7 +437,15 @@ export function createDefaultChannelCard(opts) {
       disabled: !onSystemProxy,
       onToggle: (next) => onSystemProxy?.(next),
     });
-    footer.append(el("span", "footer-switch", el("span", "", t("system_proxy")), sw), listenBadge);
+    const scopeBadge = el(
+      "span",
+      "scope-badge" + (systemProxyActive ? " is-active" : ""),
+      systemProxyActive ? t("scope_sysproxy_active") : t("scope_port_only"),
+    );
+    footer.append(
+      el("span", "footer-switch", el("span", "", t("system_proxy")), sw),
+      el("span", "card-footer-badges", scopeBadge, listenBadge),
+    );
   } else {
     footer.append(el("span", "card-footer-left", listenBadge));
   }
@@ -535,11 +544,16 @@ export function createResidentialList({
       );
     }
 
+    const scopeText =
+      ch.ruleCount > 0
+        ? `${t("scope_port_and")} ${ch.ruleCount} ${t("scope_rules_unit")}`
+        : t("scope_port_only");
     const row = el(
       "div",
       "channel-row residential-row",
       status(t, { ...ch, running: isRunning, locked: isLocked }),
       name,
+      el("span", "scope-badge", scopeText),
       portButton(t, ch, { includeEnv: false, onCopy, onNotify }),
       metricNode,
       toggle(ch, ch.name, onToggle),
@@ -610,4 +624,313 @@ export function createSubscriptionBar({ t, sources, primary, onPrimary, onRefres
     card.append(el("div", "quota-row", meter));
   }
   return card;
+}
+
+export function createSingleVpnOverview({
+  t,
+  defaultChannel,
+  residentialChannels = [],
+  vpn = null,
+  coreStopped = false,
+  regions = [],
+  subscription = null,
+  onToggleCore,
+  onSelectExit,
+  onMode,
+  onRegions,
+  onUnpin,
+  onVerify,
+  onApprove,
+  onAddChannel,
+  menu,
+}) {
+  const target = vpn?.target ?? { kind: "default" };
+  const phase = coreStopped ? "disconnected" : (vpn?.phase ?? "disconnected");
+  const isResTarget = target?.kind === "residential";
+  const activeRes = isResTarget
+    ? residentialChannels.find((ch) => ch.id === target.id) ?? null
+    : null;
+  const effectiveIsRes = Boolean(isResTarget && activeRes);
+  const isRunning = !coreStopped && phase !== "disconnected";
+
+  const activeName = effectiveIsRes ? activeRes.name : t("default_channel");
+  const heroDotCls =
+    phase === "connected"
+      ? "active"
+      : phase === "switching" || phase === "verifying"
+        ? "connecting"
+        : phase === "blocked"
+          ? "bad"
+          : "idle";
+  const heroDot = el("span", "state-dot " + heroDotCls);
+  heroDot.setAttribute("role", "img");
+  heroDot.setAttribute("aria-label", activeName);
+
+  const powerBtn = button(
+    "button sm " + (isRunning ? "" : "primary"),
+    isRunning ? t("stop_engine") : t("start_engine"),
+    onToggleCore,
+  );
+  powerBtn.disabled = !onToggleCore || phase === "switching";
+
+  const heroHead = el(
+    "div",
+    "vpn-hero-head",
+    el(
+      "div",
+      "vpn-hero-title-group",
+      el("span", "vpn-hero-kicker muted", t("vpn_exit_title")),
+      el("div", "vpn-hero-title-row", heroDot, el("strong", "truncate channel-title", activeName)),
+    ),
+    powerBtn,
+  );
+
+  const heroBody = el("div", "card-body vpn-hero-body", heroHead);
+
+  if (effectiveIsRes) {
+    const lock = isRunning ? channelLockMeta(t, activeRes, "residential") : null;
+    const isBadLock = Boolean(lock && lock.kind !== "verifying");
+    const primaryText =
+      phase === "switching"
+        ? t("vpn_phase_switching")
+        : phase === "verifying"
+          ? t("vpn_phase_verifying")
+          : phase === "blocked"
+            ? (lock?.reason ? `${t("vpn_phase_blocked")} · ${lock.reason}` : t("vpn_phase_blocked"))
+            : isRunning
+              ? activeRes.exit_ip || t("destination")
+              : activeRes.expected_ip || t("stopped");
+    const topLine = el(
+      "div",
+      "exit-box-top",
+      el("strong", "exit-node mono truncate" + (isBadLock ? " is-bad" : ""), primaryText),
+    );
+    if (isRunning && phase === "connected" && activeRes.latency_ms != null) {
+      topLine.append(
+        el("span", "latency-split", el("span", "mono", `${activeRes.latency_ms} ${t("ms")}`)),
+      );
+    } else if (isRunning && lock) {
+      topLine.append(el("span", "fail-closed " + lock.tone, lock.label));
+    }
+    const relayText =
+      activeRes.transit === "direct"
+        ? t("vpn_direct_exit")
+        : `${t("vpn_relay_base")} · ${activeRes.current_node || t("relay")}`;
+    const metaLine = el(
+      "div",
+      "exit-box-meta muted",
+      el("span", "truncate", relayText),
+    );
+    heroBody.append(
+      el("div", "exit-box", topLine, metaLine),
+      el("p", "vpn-exclusive-note muted", t("vpn_res_exclusive_note")),
+    );
+    if (isBadLock && activeRes.locked_reason === "ip_drift" && (onVerify || onApprove)) {
+      const actions = el("div", "res-quick-actions");
+      if (onVerify) {
+        const vb = button("button sm", "", () => onVerify(activeRes));
+        vb.append(icon("refresh"), el("span", "", t("verify")));
+        actions.append(vb);
+      }
+      if (onApprove) {
+        const ab = button("button sm", "", () => onApprove(activeRes));
+        ab.append(icon("check"), el("span", "", t("approve_edit")));
+        actions.append(ab);
+      }
+      heroBody.append(actions);
+    }
+  } else {
+    const modes = el("div", "segmented default-mode-seg vpn-mode-seg");
+    modes.setAttribute("role", "group");
+    modes.setAttribute("aria-label", t("mode"));
+    for (const mode of ["smart", "global", "direct"]) {
+      modes.append(choice("", t(mode), mode === defaultChannel.mode, onMode && (() => onMode(mode))));
+    }
+    const lock = isRunning ? channelLockMeta(t, defaultChannel, "default") : null;
+    const isBadLock = Boolean(lock && lock.kind !== "verifying");
+    const active = isRunning && defaultChannel.mode !== "direct" && !lock;
+    const nodeLabel = !isRunning
+      ? t("stopped")
+      : phase === "switching"
+        ? t("vpn_phase_switching")
+        : defaultChannel.mode === "direct"
+          ? t("direct")
+          : lock
+            ? lock.kind === "verifying"
+              ? t("waiting_sample")
+              : lock.reason || lock.label
+            : defaultChannel.current_node || t("waiting_sample");
+    const topLine = el(
+      "div",
+      "exit-box-top",
+      el("strong", "exit-node truncate" + (isBadLock ? " is-bad" : ""), nodeLabel),
+    );
+    if (lock) {
+      topLine.append(el("span", "fail-closed " + lock.tone, lock.label));
+    } else if (active && defaultChannel.latency_ms != null) {
+      const gradeKey = latencyGradeKey(defaultChannel.tier);
+      const warn = defaultChannel.tier != null && defaultChannel.tier >= 2;
+      const pill = el(
+        "span",
+        "latency-split" + (warn ? " is-warn" : ""),
+        el("span", "mono", defaultChannel.latency_ms + " " + t("ms")),
+      );
+      if (gradeKey) pill.append(el("span", "latency-grade", t(gradeKey)));
+      topLine.append(pill);
+    }
+    const metaLine = el("div", "exit-box-meta muted");
+    if (active) {
+      if (defaultChannel.pinned_node_id && onUnpin) {
+        const unpinBtn = button("exit-pin-reset", "", () => onUnpin());
+        unpinBtn.title = t("pinned_click_restore");
+        unpinBtn.setAttribute("aria-label", t("unpin_node"));
+        unpinBtn.append(icon("lock"), el("span", "", t("pinned")));
+        metaLine.append(unpinBtn);
+      } else {
+        metaLine.append(el("span", "", defaultChannel.pinned_node_id ? t("pinned") : t("auto_select")));
+      }
+      metaLine.append(
+        el("span", "meta-sep"),
+        el("span", "mono", t("dwell_label") + " " + formatDwell(t, defaultChannel.dwell_remaining_secs)),
+      );
+      if (defaultChannel.protocol) {
+        metaLine.append(el("span", "meta-sep"), el("span", "mono", String(defaultChannel.protocol).toUpperCase()));
+      }
+    } else {
+      metaLine.append(el("span", "", isRunning ? t(defaultChannel.mode) : t("idle")));
+    }
+    heroBody.append(modes, el("div", "exit-box", topLine, metaLine));
+  }
+
+  const heroCard = el("section", "card overview-card vpn-hero-card", heroBody);
+
+  // Exclusive exit radio switcher
+  const switchHead = el(
+    "div",
+    "channel-row block-heading",
+    el("div", "block-title-row grow", el("strong", "", t("vpn_exit_switch"))),
+  );
+  if (onAddChannel) {
+    const addBtn = button("button sm", "", onAddChannel);
+    addBtn.append(icon("plus"), el("span", "", t("add_channel")));
+    switchHead.append(addBtn);
+  }
+
+  const exitList = el("section", "list-card vpn-exit-list");
+  exitList.setAttribute("role", "radiogroup");
+  exitList.setAttribute("aria-label", t("vpn_exit_switch"));
+
+  const makeExitRow = ({ selected, running: rowRunning, badgeText, badgeTone, titleText, subText, onSelect, moreEntries }) => {
+    const radio = el("span", "vpn-radio" + (selected ? " is-checked" : ""));
+    radio.setAttribute("aria-hidden", "true");
+    const mainBtn = button("vpn-exit-main", "", () => {
+      if (selected && rowRunning) return;
+      onSelect?.();
+    });
+    mainBtn.setAttribute("role", "radio");
+    mainBtn.setAttribute("aria-checked", String(Boolean(selected)));
+    const textCol = el(
+      "span",
+      "vpn-exit-text",
+      el("span", "vpn-exit-name truncate", titleText),
+      subText ? el("span", "vpn-exit-sub muted truncate", subText) : null,
+    );
+    mainBtn.append(radio, textCol);
+    if (badgeText) {
+      mainBtn.append(el("span", "vpn-exit-badge" + (badgeTone ? " " + badgeTone : ""), badgeText));
+    }
+    const row = el("div", "vpn-exit-row" + (selected ? " is-selected" : ""), mainBtn);
+    if (moreEntries) {
+      const more = createIconButton({
+        icon: "more",
+        title: t("more"),
+        size: "sm",
+        variant: "ghost",
+        onClick: () => openPopoverMenu(more, moreEntries()),
+      });
+      more.setAttribute("aria-haspopup", "menu");
+      row.append(more);
+    }
+    return row;
+  };
+
+  const defaultSelected = !effectiveIsRes;
+  const defaultRunning = defaultSelected && isRunning;
+  exitList.append(
+    makeExitRow({
+      selected: defaultSelected,
+      running: defaultRunning,
+      badgeText: defaultRunning ? t("vpn_in_use") : null,
+      badgeTone: defaultRunning ? "is-active" : "",
+      titleText: t("default_channel"),
+      subText: t(defaultChannel.mode),
+      onSelect: () => onSelectExit?.({ kind: "default" }),
+      moreEntries: null,
+    }),
+  );
+
+  for (const ch of residentialChannels) {
+    const selected = effectiveIsRes && activeRes.id === ch.id;
+    const rowRunning = selected && isRunning;
+    const lock = rowRunning ? channelLockMeta(t, ch, "residential") : null;
+    const badgeText = !rowRunning
+      ? null
+      : lock
+        ? lock.label
+        : t("vpn_in_use");
+    const badgeTone = !rowRunning
+      ? ""
+      : lock
+        ? lock.tone
+        : "is-active";
+    const subParts = [];
+    if (ch.transit === "direct") subParts.push(t("vpn_direct_exit"));
+    else subParts.push(t("vpn_relay_base"));
+    if (ch.exit_ip || ch.expected_ip) subParts.push(ch.exit_ip || ch.expected_ip);
+    exitList.append(
+      makeExitRow({
+        selected,
+        running: rowRunning,
+        badgeText,
+        badgeTone,
+        titleText: ch.name,
+        subText: subParts.join(" · "),
+        onSelect: () => onSelectExit?.({ kind: "residential", id: ch.id }),
+        moreEntries: menu ? () => menu(ch) : null,
+      }),
+    );
+  }
+  const switchBlock = el("section", "block vpn-switch-block", switchHead, exitList);
+
+  // Transit / Relay base infrastructure card
+  const isDirectRes = effectiveIsRes && activeRes.transit === "direct";
+  const baseHead = el(
+    "div",
+    "channel-row block-heading",
+    el("div", "block-title-row grow", el("strong", "", t("vpn_relay_base"))),
+  );
+  const baseCard = el("section", "card overview-card vpn-base-card" + (isDirectRes ? " is-dimmed" : ""));
+  if (isDirectRes) {
+    baseCard.append(el("div", "card-body", el("p", "muted vpn-direct-note", t("vpn_direct_no_relay"))));
+  } else {
+    const regionReadOnly =
+      effectiveIsRes && activeRes.transit && typeof activeRes.transit === "object";
+    const selectedRegions = regionReadOnly
+      ? activeRes.transit.selected_subscriptions?.regions ?? []
+      : defaultChannel.selected_regions ?? [];
+    const regionGrid = createRegionChips({
+      t,
+      regions,
+      selected: selectedRegions,
+      onRegions: regionReadOnly ? undefined : onRegions,
+      grid: true,
+    });
+    baseCard.append(el("div", "card-body", regionGrid));
+  }
+  if (subscription) {
+    baseCard.append(renderSubscriptionStrip(t, subscription));
+  }
+  const baseBlock = el("section", "block vpn-base-block", baseHead, baseCard);
+
+  return el("div", "overview-pane vpn-overview", heroCard, switchBlock, baseBlock);
 }

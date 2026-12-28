@@ -58,6 +58,7 @@ async function boot() {
     t: i18n.t,
     transport,
     systemProxy: true,
+    channelLayout: "parallel_ports",
     hasSettings: true,
     canCameraScan: false,
     onChange: header.draw,

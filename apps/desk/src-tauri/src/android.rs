@@ -23,10 +23,8 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 
 #[tauri::command]
 async fn core_command(app: AppHandle, command: CoreCommand) -> Result<Value, String> {
-    // Start needs the VPN permission and foreground service; Stop only talks to it.
-    let launch = matches!(&command, CoreCommand::Start)
-        || matches!(&command, CoreCommand::Apply(c)
-        if c.default_channel.enabled || c.residential_channels.iter().any(|r| r.enabled));
+    // Start and ConnectVpn need the VPN permission and foreground service; Apply only edits config.
+    let launch = matches!(&command, CoreCommand::Start | CoreCommand::ConnectVpn(_));
     tauri_plugin_vobo::request(&app, json!({"command":command}), launch).await
 }
 #[tauri::command]
@@ -190,16 +188,6 @@ fn prebind_sockets(sockets: &[std::net::SocketAddr]) -> Result<()> {
     drop(guards);
     Ok(())
 }
-fn project_config(config: &vobo_proto::CoreConfig, running: bool) -> vobo_proto::CoreConfig {
-    let mut projected = config.clone();
-    if !running {
-        projected.default_channel.enabled = false;
-        for ch in &mut projected.residential_channels {
-            ch.enabled = false;
-        }
-    }
-    projected
-}
 struct AndroidEngine {
     api: &'static Api,
     running: bool,
@@ -316,9 +304,9 @@ impl Host {
                     },
                     Ok(()) = config.changed() => {
                         let Some(core) = watched.upgrade() else { break };
+                        let _ = core;
                         let raw = config.borrow_and_update().clone();
-                        let running = core.lock().await.engine_mut().running;
-                        json!({"config": project_config(&raw, running)})
+                        json!({"config": raw})
                     },
                     else=>break,
                 };
@@ -343,76 +331,38 @@ impl Host {
                     .context("No port")?;
                 return Ok(json!({"port":port}));
             }
-            let mut command: CoreCommand = serde_json::from_value(req["command"].clone())?;
+            let command: CoreCommand = serde_json::from_value(req["command"].clone())?;
             // A tile stop/revocation must close the VPN even if persistence fails.
-            // Keep the LKG intact, including the enabled residential channels.
+            // Keep the LKG and mobile_target intact for resume.
             if matches!(command, CoreCommand::Stop) {
                 core.stop()?;
+                let status = core.display_status();
+                service()?.send(json!({"status": status.clone()}))?;
+                return Ok(json!({"status": status}));
             }
-            if matches!(command, CoreCommand::Start) && !core.has_enabled_channels() {
-                let mut c = core.config().clone();
-                ensure!(
-                    c.subscriptions.iter().any(|s| s.enabled),
-                    "Missing enabled subscription"
-                );
-                c.default_channel.enabled = true;
-                command = CoreCommand::Apply(Box::new(c));
+            if matches!(command, CoreCommand::GetConfig) {
+                return Ok(json!({"config": core.config().clone()}));
+            }
+            if matches!(command, CoreCommand::Status) {
+                return Ok(json!({"status": core.display_status()}));
             }
             if matches!(command, CoreCommand::Start) {
                 ensure!(core.can_start_current(), "Cannot start VPN with current config");
             }
-            if matches!(command, CoreCommand::GetConfig | CoreCommand::Stop) {
-                let running = core.engine_mut().running;
-                let view = json!({"config": project_config(core.config(), running)});
-                if matches!(command, CoreCommand::Stop) {
-                    service()?.send(view.clone())?;
-                }
-                return Ok(view);
-            }
-            if matches!(command, CoreCommand::Status) {
-                return Ok(json!({"status":core.display_status()}));
-            }
-            let is_apply = matches!(&command, CoreCommand::Apply(_));
+            let is_connect = matches!(&command, CoreCommand::ConnectVpn(_));
             let is_import = matches!(&command, CoreCommand::ImportBundle { .. });
-            if let CoreCommand::Apply(c) = &mut command {
-                c.default_channel.take_system_proxy = false;
-            }
-            let start_if_stopped = matches!(
-                &command,
-                CoreCommand::Apply(c)
-                    if c.default_channel.enabled
-                        || c.residential_channels.iter().any(|r| r.enabled)
-            );
-            let mut resume = matches!(command, CoreCommand::Start);
-            let mut reply = core.execute(command).await?;
-            if is_apply
-                && !start_if_stopped
-                && !matches!(reply, CoreReply::Error(_))
-                && core.engine_mut().running
-            {
-                core.stop()?;
-                reply = CoreReply::Status(Box::new(core.status()));
-            }
-            if start_if_stopped
-                && !matches!(reply, CoreReply::Error(_))
-                && core.status().state == vobo_proto::RunState::Stopped
-            {
-                ensure!(core.can_start_current(), "Cannot start VPN with current config");
-                match core.execute(CoreCommand::Start).await? {
-                    CoreReply::Error(e) => anyhow::bail!(e),
-                    next => reply = next,
-                }
-                resume = true;
-            }
+            let reply = core.execute(command).await?;
             if is_import && !matches!(reply, CoreReply::Error(_)) {
-                let running = core.engine_mut().running;
-                let projected = project_config(core.config(), running);
-                service()?.send(json!({"config": projected.clone()}))?;
-                return Ok(json!({"config": projected}));
+                let cfg = core.config().clone();
+                service()?.send(json!({"config": cfg.clone()}))?;
+                return Ok(json!({"config": cfg}));
             }
-            if resume || (is_apply && !start_if_stopped && !matches!(reply, CoreReply::Error(_))) {
-                let running = core.engine_mut().running;
-                service()?.send(json!({"config": project_config(core.config(), running)}))?;
+            if (is_connect || matches!(reply, CoreReply::Status(_)))
+                && !matches!(reply, CoreReply::Error(_))
+            {
+                let status = core.display_status();
+                service()?.send(json!({"status": status.clone()}))?;
+                return Ok(json!({"status": status}));
             }
             Ok(serde_json::to_value(reply)?)
         })
@@ -451,6 +401,7 @@ extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeNetworkChanged(_: JNIEnv, _
             if guard.engine_mut().running {
                 // SAFETY: library remains pinned while Host is alive.
                 unsafe { (guard.engine_mut().api.flush)() };
+                guard.lock_residential_on_network_change().await;
                 let _ = guard.execute(CoreCommand::Check).await;
             }
         });

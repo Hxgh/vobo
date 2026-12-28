@@ -43,6 +43,52 @@ pub fn compile(c: &CoreConfig, single: bool) -> Result<Vec<String>> {
     table(c, single, true)
 }
 pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<String>> {
+    if single && !c.default_channel.enabled {
+        let enabled_res: Vec<_> = c
+            .residential_channels
+            .iter()
+            .filter(|ch| ch.enabled)
+            .collect();
+        if enabled_res.len() == 1 {
+            let active = enabled_res[0];
+            let mut out = vec![];
+            for r in c.rules.iter().filter(|r| r.enabled) {
+                let keep_reject = match &r.target {
+                    RuleTarget::Reject => true,
+                    RuleTarget::Residential(id) if id != &active.id => true,
+                    _ => false,
+                };
+                if !keep_reject {
+                    continue;
+                }
+                ensure!(
+                    !r.pattern.trim().is_empty() && !r.pattern.contains([',', '\n', '\r']),
+                    "invalid rule pattern"
+                );
+                let kind = match r.match_type {
+                    MatchType::Domain => "DOMAIN",
+                    MatchType::DomainSuffix => "DOMAIN-SUFFIX",
+                    MatchType::DomainKeyword => "DOMAIN-KEYWORD",
+                    MatchType::IpCidr => match r.pattern.parse::<ipnet::IpNet>()? {
+                        ipnet::IpNet::V4(_) => "IP-CIDR",
+                        _ => "IP-CIDR6",
+                    },
+                };
+                let suffix = if kind.starts_with("IP-") {
+                    ",no-resolve"
+                } else {
+                    ""
+                };
+                out.push(format!("{kind},{},REJECT{suffix}", r.pattern));
+            }
+            // Exclusive residential VPN: route all phone traffic through data-<id>,
+            // followed immediately by MATCH,REJECT so unsupported UDP never falls back to DIRECT.
+            out.push(format!("MATCH,{}", data(&active.id)));
+            out.push("MATCH,REJECT".into());
+            return Ok(out);
+        }
+        return Ok(vec!["MATCH,REJECT".into()]);
+    }
     let mut out = vec![];
     for r in c.rules.iter().filter(|r| r.enabled) {
         let target = match &r.target {
@@ -97,10 +143,6 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
     }
     if single {
         if !c.default_channel.enabled {
-            if c.residential_channels.iter().any(|ch| ch.enabled) {
-                out.push("MATCH,DIRECT".into());
-                return Ok(out);
-            }
             return Ok(vec!["MATCH,REJECT".into()]);
         }
         match c.default_channel.mode {

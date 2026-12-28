@@ -27,6 +27,8 @@ export const transport = {
   getStatus: () => invoke("get_status"),
   start: () => execute("start"),
   stop: () => execute("stop"),
+  connectVpn: (target: { kind: "default" } | { kind: "residential"; id: string }) =>
+    execute({ connect_vpn: target }),
   applyConfig: (apply: unknown) => execute({ apply }),
   refresh: (refresh: string) => execute({ refresh }),
   check: () => execute("check"),

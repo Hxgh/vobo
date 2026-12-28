@@ -386,6 +386,38 @@ impl Default for ChannelStatus {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum VpnExit {
+    Default,
+    Residential(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnPhase {
+    #[default]
+    Disconnected,
+    Switching,
+    Verifying,
+    Connected,
+    Blocked,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<VpnExit>,
+    pub phase: VpnPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_reason: Option<DiagnosticLayer>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemProxyStatus {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CoreStatus {
@@ -395,6 +427,10 @@ pub struct CoreStatus {
     pub available_regions: Vec<RegionCount>,
     pub healthy_by_subscription: BTreeMap<String, usize>,
     pub diagnostic: Option<DiagnosticIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnStatus>,
+    #[serde(default)]
+    pub system_proxy: SystemProxyStatus,
     pub version: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -453,6 +489,7 @@ pub enum CoreCommand {
     GetConfig,
     Start,
     Stop,
+    ConnectVpn(VpnExit),
     Apply(Box<CoreConfig>),
     Refresh(String),
     Check,

@@ -84,29 +84,40 @@ fn single_and_bridge_rules() -> Result<()> {
     let mut compiler = compiler();
     let multi = compiler.compile(&c, &n, &s)?;
     assert!(multi[0].yaml.contains("DOMAIN-SUFFIX,example.com,bridge-r"));
-    compiler.topology = Topology::SingleInstance;
-    let units = compiler.compile(&c, &n, &s)?;
-    assert_eq!(units.len(), 1);
-    let v: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
-    assert_eq!(v["rules"][0], "DOMAIN-SUFFIX,example.com,data-r");
-    assert_eq!(v["rules"][1], "DOMAIN-SUFFIX,example.com,REJECT");
-    assert_eq!(v["tun"]["mtu"], 1500);
-    assert_eq!(v["tun"]["auto-route"], false);
-    assert_eq!(v["tun"]["auto-detect-interface"], false);
-    assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
-    assert_eq!(v["sniffer"]["enable"], true);
-    assert_eq!(v["proxy-groups"][1]["proxies"][0], "REJECT");
     for unit in &multi {
         let cfg: Value = serde_yaml_ng::from_str(&unit.yaml)?;
         for key in ["tun", "dns", "sniffer", "ipv6"] {
             assert!(cfg.get(key).is_none());
         }
     }
-    compiler.topology = Topology::MultiProcess;
     assert!(compiler.compile(&c, &n, &s)? == multi);
+
+    // SingleInstance enforces mutually exclusive single exit (default OR one residential).
     compiler.topology = Topology::SingleInstance;
-    assert_eq!(v["listeners"][1]["proxy"], "data-r");
-    assert_eq!(v["listeners"][2]["proxy"], "probe-r");
+    assert!(compiler.compile(&c, &n, &s).is_err());
+
+    let mut default_only = c.clone();
+    default_only.residential_channels[0].enabled = false;
+    let units = compiler.compile(&default_only, &n, &s)?;
+    assert_eq!(units.len(), 1);
+    let v: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+    assert_eq!(v["rules"][0], "DOMAIN-SUFFIX,example.com,REJECT");
+    assert_eq!(v["tun"]["mtu"], 1500);
+    assert_eq!(v["tun"]["auto-route"], false);
+    assert_eq!(v["tun"]["auto-detect-interface"], false);
+    assert_eq!(v["tun"]["disable-icmp-forwarding"], true);
+    assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
+    assert_eq!(v["sniffer"]["enable"], true);
+
+    let mut res_only = c.clone();
+    res_only.default_channel.enabled = false;
+    let res_units = compiler.compile(&res_only, &n, &s)?;
+    assert_eq!(res_units.len(), 1);
+    let rv: Value = serde_yaml_ng::from_str(&res_units[0].yaml)?;
+    assert_eq!(rv["listeners"][0]["proxy"], "data-r");
+    assert_eq!(rv["listeners"][1]["proxy"], "probe-r");
+    assert_eq!(rv["proxy-groups"][0]["proxies"][0], "REJECT");
+
     c.residential_channels.clear();
     assert!(compiler.compile(&c, &n, &s).is_err());
     Ok(())
@@ -152,7 +163,7 @@ fn android_residential_never_falls_through() -> Result<()> {
     Ok(())
 }
 #[test]
-fn android_residential_only_preserves_system_traffic() -> Result<()> {
+fn android_residential_exclusive_locks_all_traffic() -> Result<()> {
     let (mut c, n, s) = fixture();
     c.default_channel.enabled = false;
     c.rules.push(CustomRule {
@@ -164,7 +175,13 @@ fn android_residential_only_preserves_system_traffic() -> Result<()> {
     c.rules.push(CustomRule {
         pattern: "blocked.example.com".into(),
         match_type: MatchType::DomainSuffix,
-        target: RuleTarget::DefaultProxy,
+        target: RuleTarget::Reject,
+        ..Default::default()
+    });
+    c.rules.push(CustomRule {
+        pattern: "direct.example.com".into(),
+        match_type: MatchType::DomainSuffix,
+        target: RuleTarget::Direct,
         ..Default::default()
     });
     let compiler = Compiler::new(std::path::Path::new("."), Topology::SingleInstance);
@@ -179,16 +196,30 @@ fn android_residential_only_preserves_system_traffic() -> Result<()> {
     assert_eq!(
         rules.iter().map(|r| r.as_str().unwrap()).collect::<Vec<_>>(),
         vec![
-            "DOMAIN-SUFFIX,example.com,data-r",
-            "DOMAIN-SUFFIX,example.com,REJECT",
-            "MATCH,DIRECT",
+            "DOMAIN-SUFFIX,blocked.example.com,REJECT",
+            "MATCH,data-r",
+            "MATCH,REJECT",
         ]
     );
+    assert!(!units[0].yaml.contains("DIRECT"));
+    let groups = cfg["proxy-groups"].as_array().unwrap();
+    assert!(!groups.iter().any(|g| g["name"] == "default"));
+    assert!(groups.iter().any(|g| g["name"] == "GLOBAL" && g["proxies"] == json!(["REJECT"])));
+    assert_eq!(
+        cfg["dns"]["nameserver"],
+        json!([
+            "https://1.1.1.1/dns-query#data-r",
+            "https://8.8.8.8/dns-query#data-r"
+        ])
+    );
+    assert!(cfg["dns"].get("nameserver-policy").is_none());
+    assert_eq!(cfg["tun"]["disable-icmp-forwarding"], true);
     Ok(())
 }
 #[test]
-fn android_main_listener_obeys_residential_rules_in_all_modes() -> Result<()> {
+fn android_main_listener_and_exclusive_modes() -> Result<()> {
     let (mut c, n, s) = fixture();
+    c.residential_channels[0].enabled = false;
     let compiler = Compiler::new(std::path::Path::new("."), Topology::SingleInstance);
     for mode in [Mode::Smart, Mode::Global, Mode::Direct] {
         c.default_channel.mode = mode;
@@ -201,13 +232,7 @@ fn android_main_listener_obeys_residential_rules_in_all_modes() -> Result<()> {
             .find(|l| l["name"] == "main")
             .unwrap();
         assert!(main.get("proxy").is_none());
-        let data = cfg["listeners"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|l| l["name"] == "data-r")
-            .unwrap();
-        assert_eq!(data["proxy"], "data-r");
+        assert!(!cfg["listeners"].as_array().unwrap().iter().any(|l| l["name"] == "data-r"));
     }
     Ok(())
 }
@@ -295,21 +320,51 @@ fn android_can_resume_matrix() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-async fn android_disable_last_channel_stops_runtime() -> Result<()> {
+async fn android_single_vpn_exclusive_connect_and_mobile_state() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::new(dir.path())?;
-    let mut core = VoboCore::new(store, MockEngine::default(), Topology::SingleInstance)?;
+    let mut core = VoboCore::new(store.clone(), MockEngine::default(), Topology::SingleInstance)?;
     let (mut c, _, _) = fixture();
-    c.residential_channels.clear();
     c.default_channel.mode = Mode::Direct;
+    c.residential_channels[0].transit = Transit::Direct;
+    // Desktop-synced config has BOTH default and residential enabled.
     core.apply(c.clone()).await?;
-    core.start().await?;
-    assert_eq!(core.status().state, RunState::Running);
+    assert_eq!(core.status().state, RunState::Stopped);
+    assert_eq!(core.status().vpn.as_ref().unwrap().phase, VpnPhase::Disconnected);
 
-    c.default_channel.enabled = false;
+    // Connect default exit -> mobile.json stores Default, raw config keeps desktop flags intact.
+    core.connect_vpn(VpnExit::Default).await?;
+    assert_eq!(core.status().state, RunState::Running);
+    assert_eq!(
+        core.status().vpn.as_ref().unwrap().target,
+        Some(VpnExit::Default)
+    );
+    assert!(core.config().residential_channels[0].enabled);
+
+    // Atomically switch to residential exit -> default stops, residential runs (locked until probe).
+    core.connect_vpn(VpnExit::Residential("r".into())).await?;
+    let vpn = core.status().vpn.unwrap();
+    assert_eq!(vpn.target, Some(VpnExit::Residential("r".into())));
+    assert_eq!(vpn.phase, VpnPhase::Verifying);
+    assert!(!core.status().default_channel.running);
+    assert_eq!(core.status().residential_channels.len(), 1);
+    assert!(core.status().residential_channels[0].locked);
+
+    // Stop preserves mobile_target across restart & config edits.
+    core.stop()?;
+    assert_eq!(core.status().state, RunState::Stopped);
+    assert!(VoboCore::<MockEngine>::can_resume(&store));
+    c.default_channel.mode = Mode::Smart;
+    core.apply(c.clone()).await?;
+    assert_eq!(core.mobile_target(), Some(&VpnExit::Residential("r".into())));
+    assert!(VoboCore::<MockEngine>::can_resume(&store));
+
+    // Deleting the active residential channel stops cleanly and clears mobile_target.
+    core.connect_vpn(VpnExit::Residential("r".into())).await?;
+    c.residential_channels.clear();
     core.apply(c).await?;
     assert_eq!(core.status().state, RunState::Stopped);
-    assert!(!core.has_enabled_channels());
+    assert_eq!(core.mobile_target(), None);
     Ok(())
 }
 #[test]
@@ -438,7 +493,8 @@ fn private_runtime_and_unix_path_limit() -> Result<()> {
         )?;
         assert_eq!(runtime.metadata()?.permissions().mode() & 0o777, 0o700);
     }
-    let (c, n, s) = fixture();
+    let (mut c, n, s) = fixture();
+    c.residential_channels[0].enabled = false;
     let path = std::path::Path::new("/").join("界".repeat(28) + "x");
     let compiler = Compiler::new(&path, Topology::SingleInstance);
     let error = compiler.compile(&c, &n, &s).err().unwrap();
@@ -584,8 +640,7 @@ fn acl_is_per_process_and_validated() -> Result<()> {
     assert!(units[0].yaml.contains("192.0.2.0/24"));
     assert!(units[1].yaml.contains("203.0.113.0/24"));
     compiler.topology = Topology::SingleInstance;
-    assert!(compiler.compile(&c, &n, &s).is_err());
-    c.default_channel.allowed_ips = c.residential_channels[0].allowed_ips.clone();
+    c.residential_channels[0].enabled = false;
     assert!(compiler.compile(&c, &n, &s).is_ok());
     c.default_channel.allowed_ips = vec!["invalid".into()];
     assert!(compiler.compile(&c, &n, &s).is_err());
@@ -647,6 +702,7 @@ fn android_split_dns_avoids_domestic_overseas_race() -> Result<()> {
 
     // Smart mode with built-in MRS: overseas via #default, domestic/private via domestic DoH.
     c.default_channel.enabled = true;
+    c.residential_channels[0].enabled = false;
     c.default_channel.mode = Mode::Smart;
     let smart: Value = serde_yaml_ng::from_str(&comp.compile(&c, &n, &s)?[0].yaml)?;
     assert_eq!(
@@ -685,14 +741,18 @@ fn android_split_dns_avoids_domestic_overseas_race() -> Result<()> {
             .contains("#default")
     );
 
-    // Residential-only (default disabled): never reference #default.
+    // Residential-exclusive: DNS via #data-r IP-literal DoH only, never #default or domestic fallback.
     c.default_channel.enabled = false;
+    c.residential_channels[0].enabled = true;
     c.default_channel.mode = Mode::Smart;
     let res_only: Value = serde_yaml_ng::from_str(&comp.compile(&c, &n, &s)?[0].yaml)?;
-    assert!(
-        !res_only["dns"]["nameserver"]
-            .to_string()
-            .contains("#default")
+    assert_eq!(
+        res_only["dns"]["nameserver"],
+        serde_json::json!([
+            "https://1.1.1.1/dns-query#data-r",
+            "https://8.8.8.8/dns-query#data-r"
+        ])
     );
+    assert!(res_only["dns"].get("nameserver-policy").is_none());
     Ok(())
 }

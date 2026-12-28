@@ -58,13 +58,21 @@ check_elf() {
 check_elf "$icon_tmp/libmihomo.so"
 cp "$icon_tmp/libmihomo.so" "$out/"
 pnpm exec tauri android build --apk --ci "${build_args[@]}"
+resolve_bt_dir() {
+  local pinned="${VOBO_ANDROID_BUILD_TOOLS:-36.1.0}"
+  if [[ -x "$ANDROID_HOME/build-tools/$pinned/zipalign" && -x "$ANDROID_HOME/build-tools/$pinned/apksigner" ]]; then
+    printf '%s\n' "$ANDROID_HOME/build-tools/$pinned"
+    return 0
+  fi
+  ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1
+}
 apk_root="src-tauri/gen/android/app/build/outputs/apk"
 if ! $is_debug && [[ -n "${VOBO_ANDROID_KEYSTORE:-}" ]]; then
   : "${VOBO_ANDROID_KEYSTORE_PASS:?需要 VOBO_ANDROID_KEYSTORE_PASS}"
   : "${VOBO_ANDROID_KEY_ALIAS:?需要 VOBO_ANDROID_KEY_ALIAS}"
   : "${VOBO_ANDROID_KEY_PASS:?需要 VOBO_ANDROID_KEY_PASS}"
   [[ -f "$VOBO_ANDROID_KEYSTORE" ]] || { echo "找不到 Android keystore: $VOBO_ANDROID_KEYSTORE" >&2; exit 1; }
-  bt_dir="$(ls -1d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+  bt_dir="$(resolve_bt_dir)"
   [[ -n "$bt_dir" && -x "$bt_dir/zipalign" && -x "$bt_dir/apksigner" ]] || {
     echo "Android Build Tools 中缺少 zipalign 或 apksigner" >&2
     exit 1
@@ -101,7 +109,7 @@ elif [[ -z "${VOBO_ANDROID_KEYSTORE:-}" ]]; then
 fi
 apk="$(find "$apk_root" -name "*-$flavor.apk" | sort | head -1)"
 [[ -n "$apk" ]] || { echo "Missing $flavor APK" >&2; exit 1; }
-bt_dir="$(ls -1d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+bt_dir="$(resolve_bt_dir)"
 "$bt_dir/zipalign" -c -P 16 4 "$apk"
 for lib in libmihomo.so libvobo_desk.so; do
   unzip -qo "$apk" "lib/arm64-v8a/$lib" -d "$icon_tmp"

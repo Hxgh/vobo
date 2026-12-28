@@ -35,6 +35,14 @@ pub struct ChannelUnit {
     pub probes: Vec<Probe>,
     pub sockets: Vec<std::net::SocketAddr>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+enum DnsPolicy {
+    #[default]
+    DirectDomestic,
+    DefaultSmart,
+    DefaultGlobal,
+    ResidentialExclusive(String),
+}
 #[derive(Default)]
 struct Parts {
     listeners: Vec<Value>,
@@ -43,7 +51,7 @@ struct Parts {
     rules: Vec<String>,
     probes: Vec<Probe>,
     access: Option<(Vec<String>, Option<Auth>)>,
-    use_proxy_dns: bool,
+    dns_policy: DnsPolicy,
 }
 pub struct Compiler {
     seed: Uuid,
@@ -156,15 +164,18 @@ impl Compiler {
                 rules::providers(self.rule_dir.as_deref().context("missing rule directory")?)?;
         }
         if self.topology == Topology::SingleInstance {
+            // Restrict implicit GLOBAL group so bare transit nodes or DIRECT cannot be selected.
+            let mut groups = p.groups;
+            groups.push(json!({"name": "GLOBAL", "type": "select", "proxies": ["REJECT"]}));
+            config["proxy-groups"] = json!(groups);
             // VpnService owns routes. Go injects its duplicate of the established fd.
             config["ipv6"] = json!(true);
             config["tun"] = json!({
                 "enable": true, "stack": "gvisor", "mtu": 1500,
                 "auto-route": false, "auto-detect-interface": false,
+                "disable-icmp-forwarding": true,
                 "dns-hijack": ["any:53"], "inet6-address": ["fd19:19::1/126"]
             });
-            // Split DNS avoids racing domestic DNS against overseas DoH (which causes
-            // poisoned A records and missing AAAA records for overseas domains).
             let domestic_doh = json!([
                 "https://223.5.5.5/dns-query",
                 "https://doh.pub/dns-query"
@@ -174,21 +185,40 @@ impl Compiler {
                 "ipv6": true,
                 "enhanced-mode": "redir-host",
                 "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-                "proxy-server-nameserver": domestic_doh,
-                "direct-nameserver": domestic_doh
+                "proxy-server-nameserver": domestic_doh
             });
-            if p.use_proxy_dns {
-                dns["nameserver"] = json!([
-                    "https://1.1.1.1/dns-query#default",
-                    "https://dns.google/dns-query#default"
-                ]);
-                if has_rule_providers {
-                    dns["nameserver-policy"] = json!({
-                        "rule-set:geosite-private,geosite-cn": domestic_doh
-                    });
+            match &p.dns_policy {
+                DnsPolicy::DefaultSmart => {
+                    dns["direct-nameserver"] = domestic_doh.clone();
+                    dns["nameserver"] = json!([
+                        "https://1.1.1.1/dns-query#default",
+                        "https://dns.google/dns-query#default"
+                    ]);
+                    if has_rule_providers {
+                        dns["nameserver-policy"] = json!({
+                            "rule-set:geosite-private,geosite-cn": domestic_doh
+                        });
+                    }
                 }
-            } else {
-                dns["nameserver"] = domestic_doh;
+                DnsPolicy::DefaultGlobal => {
+                    dns["direct-nameserver"] = domestic_doh;
+                    dns["nameserver"] = json!([
+                        "https://1.1.1.1/dns-query#default",
+                        "https://dns.google/dns-query#default"
+                    ]);
+                }
+                DnsPolicy::DirectDomestic => {
+                    dns["direct-nameserver"] = domestic_doh.clone();
+                    dns["nameserver"] = domestic_doh;
+                }
+                DnsPolicy::ResidentialExclusive(group_name) => {
+                    // IP-literal DoH bound strictly to the residential data group:
+                    // avoids circular DNS bootstrap and guarantees zero domestic/direct DNS leaks.
+                    dns["nameserver"] = json!([
+                        format!("https://1.1.1.1/dns-query#{group_name}"),
+                        format!("https://8.8.8.8/dns-query#{group_name}")
+                    ]);
+                }
             }
             config["dns"] = dns;
             config["sniffer"] = json!({
@@ -289,9 +319,31 @@ impl Compiler {
             c.policy.max_multiplier.is_finite() && c.policy.max_multiplier > 0.0,
             "invalid max multiplier"
         );
+        let enabled_residential: Vec<_> = c
+            .residential_channels
+            .iter()
+            .filter(|ch| ch.enabled)
+            .collect();
+        if single {
+            ensure!(
+                usize::from(d.enabled) + enabled_residential.len() <= 1,
+                "single-instance VPN allows at most one active exit"
+            );
+        }
+        let dns_policy = if d.enabled {
+            match d.mode {
+                Mode::Smart => DnsPolicy::DefaultSmart,
+                Mode::Global => DnsPolicy::DefaultGlobal,
+                Mode::Direct => DnsPolicy::DirectDomestic,
+            }
+        } else if single && enabled_residential.len() == 1 {
+            DnsPolicy::ResidentialExclusive(rules::data(&enabled_residential[0].id))
+        } else {
+            DnsPolicy::DirectDomestic
+        };
         let mut main = Parts {
             rules: rules::table(c, single, d.enabled && self.rule_dir.is_some())?,
-            use_proxy_dns: d.enabled && d.mode != Mode::Direct,
+            dns_policy,
             ..Default::default()
         };
         let mut units = vec![];
@@ -320,15 +372,22 @@ impl Compiler {
                 },
             ));
         }
-        let mut shared: BTreeMap<_, _> = pool(c, nodes, None, false)
-            .into_iter()
-            .map(|n| (&n.id, n))
-            .collect();
+        let mut shared: BTreeMap<_, _> = if !single || d.enabled {
+            pool(c, nodes, None, false)
+                .into_iter()
+                .map(|n| (&n.id, n))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         // Keep the executable group region-agnostic; Rust enforces selected_regions and StrictLock.
-        main.groups.push(group(
-            "default",
-            pool(c, nodes, None, false).iter().map(|n| n.id.clone()),
-        ));
+        // In single-instance residential-exclusive mode, do not emit a default proxy group at all.
+        if !single || d.enabled {
+            main.groups.push(group(
+                "default",
+                pool(c, nodes, None, false).iter().map(|n| n.id.clone()),
+            ));
+        }
         for ch in c.residential_channels.iter().filter(|ch| ch.enabled) {
             let exit = c
                 .exits

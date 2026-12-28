@@ -25,7 +25,8 @@ pub const SELECTED: &str = "selected.json";
 pub const LKG: &str = "lkg.json";
 pub const SYSTEM: &str = "system.json";
 pub const PREFERENCES: &str = "preferences.json";
-const KNOWN_FILES: &[&str] = &[CONFIG, CACHE, SELECTED, LKG, SYSTEM, PREFERENCES];
+pub const MOBILE: &str = "mobile.json";
+const KNOWN_FILES: &[&str] = &[CONFIG, CACHE, SELECTED, LKG, SYSTEM, PREFERENCES, MOBILE];
 impl Store {
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let root = path.into();

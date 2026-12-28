@@ -256,7 +256,7 @@ export function listenerFields(parent, t, ch) {
   };
 }
 
-export async function residential({ t, config, commit, transport, status }, existing, focus = false) {
+export async function residential({ t, config, commit, transport, status, singleVpn = false }, existing, focus = false) {
   const ch = existing ?? {
     id: uid(),
     exit_id: uid(),
@@ -296,14 +296,22 @@ export async function residential({ t, config, commit, transport, status }, exis
       params,
       expected_ip,
     };
+    const netFields = listen
+      ? listen.read()
+      : {
+          allow_lan: Boolean(ch.allow_lan),
+          listen_host: ch.listen_host ?? "127.0.0.1",
+          allowed_ips: ch.allowed_ips ?? [],
+          auth: ch.auth ?? null,
+        };
     const next = {
       ...ch,
       name: value(name),
-      port: +port.value,
+      port: port ? +port.value : ch.port,
       transit,
       top_k_candidates: +k.value,
       ip_check_interval_secs: interval.getValue(),
-      ...listen.read(),
+      ...netFields,
     };
     await commit((c) => {
       for (const [list, item] of [
@@ -318,11 +326,11 @@ export async function residential({ t, config, commit, transport, status }, exis
   }, { wide: true });
 
   const basic = el("div", "editor-section");
-  const a = pair();
+  const a = singleVpn ? basic : pair();
   const b = pair();
   const auth = pair();
   const name = field(a, t("name"), ch.name);
-  const port = field(a, t("listen_port"), ch.port, "number");
+  const port = singleVpn ? null : field(a, t("listen_port"), ch.port, "number");
   const proto = select(
     b,
     t("protocol"),
@@ -330,7 +338,8 @@ export async function residential({ t, config, commit, transport, status }, exis
     ["socks5", "http", "https", "hysteria2", "ss", "trojan", "vless"].map((p) => [p, p.toUpperCase()]),
   );
   const remote = field(b, t("port"), exit.port, "number");
-  basic.append(a, b);
+  if (!singleVpn) basic.append(a);
+  basic.append(b);
   const server = field(basic, t("server"), exit.server);
   const cipher = field(basic, t("cipher"), exit.params?.cipher ?? "aes-128-gcm");
   proto.onchange = () => {
@@ -387,10 +396,7 @@ export async function residential({ t, config, commit, transport, status }, exis
   });
   relaySec.append(box, limits);
 
-  const accessSec = el("div", "editor-section");
-  listen = listenerFields(accessSec, t, ch);
-
-  m.body.append(
+  const sections = [
     section(t("basic"), basic),
     section(
       t("relay_and_check"),
@@ -406,9 +412,14 @@ export async function residential({ t, config, commit, transport, status }, exis
         },
       ),
     ),
-    section(t("listen_and_access"), accessSec),
-    el("div", "settings-note", t("verification_hint")),
-  );
+  ];
+  if (!singleVpn) {
+    const accessSec = el("div", "editor-section");
+    listen = listenerFields(accessSec, t, ch);
+    sections.push(section(t("listen_and_access"), accessSec));
+  }
+  sections.push(el("div", "settings-note", t(singleVpn ? "vpn_res_exclusive_note" : "verification_hint")));
+  m.body.append(...sections);
   m.show();
   if (focus) policy.focus();
 }

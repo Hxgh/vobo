@@ -115,7 +115,11 @@ class VoboVpn : VpnService() {
         val cmd = JSONObject(body).opt("command")
         when (cmd) {
             is String -> if (cmd == "start" || cmd == "stop") cmd else null
-            is JSONObject -> if (cmd.has("apply")) "apply" else null
+            is JSONObject -> when {
+                cmd.has("connect_vpn") -> "connect_vpn"
+                cmd.has("apply") -> "apply"
+                else -> null
+            }
             else -> null
         }
     }.getOrNull()
@@ -138,7 +142,8 @@ class VoboVpn : VpnService() {
         val body = msg.data.getString("request") ?: return@Handler true
         client = dest
         val kind = commandKind(body)
-        val gen = if ((kind == "start" || kind == "apply") && !stopping && !revoked && !engaged) {
+        val isConnect = kind == "start" || kind == "connect_vpn"
+        val gen = if (isConnect && !stopping && !revoked && !engaged) {
             starting = true
             VoboTile.refresh(this)
             generation.get()
@@ -152,7 +157,7 @@ class VoboVpn : VpnService() {
                     data = Bundle().apply { putString("reply", reply) }
                 })
             }
-            if (kind == "start" || kind == "apply" || kind == "stop") {
+            if (isConnect || kind == "apply" || kind == "stop") {
                 val failed = hasError(reply)
                 if (kind == "stop") {
                     tunnelReady = false
@@ -162,7 +167,7 @@ class VoboVpn : VpnService() {
                     tunnelReady = if (failed) tun != null && tunnelReady else tun != null
                     starting = false
                     inFlightStart = false
-                    if (failed && kind == "start") showConnectFailureOnce(gen)
+                    if (failed && isConnect) showConnectFailureOnce(gen)
                 }
                 settle(gen)
             }

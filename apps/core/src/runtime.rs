@@ -25,6 +25,10 @@ struct Snapshot {
     nodes: Vec<ProxyNode>,
     samples: Samples,
 }
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct MobileState {
+    target: Option<VpnExit>,
+}
 pub struct VoboCore<E: EngineAdapter = SubprocessEngine> {
     guard: Guard,
     engine: E,
@@ -40,6 +44,7 @@ pub struct VoboCore<E: EngineAdapter = SubprocessEngine> {
     checks: BTreeMap<String, (u64, Option<String>, Option<DiagnosticLayer>)>,
     next_sample: u64,
     started: bool,
+    mobile_target: Option<VpnExit>,
     configs: watch::Sender<CoreConfig>,
     generation: u64,
     force: bool,
@@ -91,7 +96,15 @@ impl<E: EngineAdapter> VoboCore<E> {
                 ..Default::default()
             },
         };
-        Ok(Self {
+        let mobile_target = if topology == Topology::SingleInstance {
+            match store.load::<Option<MobileState>>(MOBILE)? {
+                Some(m) => m.target,
+                None => infer_legacy_mobile_target(&active.config),
+            }
+        } else {
+            None
+        };
+        let mut core = Self {
             guard: Guard::new(store.clone(), Native)?,
             compiler: Compiler::new(runtime, topology),
             selector: store.load(SELECTED)?,
@@ -113,7 +126,11 @@ impl<E: EngineAdapter> VoboCore<E> {
             checks: BTreeMap::new(),
             next_sample: 0,
             started: false,
-        })
+            mobile_target,
+        };
+        core.sync_status_meta();
+        core.events.send_replace(core.status.clone());
+        Ok(core)
     }
     pub fn subscribe_config(&self) -> watch::Receiver<CoreConfig> {
         self.configs.subscribe()
@@ -131,12 +148,24 @@ impl<E: EngineAdapter> VoboCore<E> {
     pub fn config(&self) -> &CoreConfig {
         &self.active.config
     }
+    fn effective_config(&self, raw: &CoreConfig) -> CoreConfig {
+        effective_config_for(self.compiler.topology, raw, self.mobile_target.as_ref())
+    }
+    pub fn mobile_target(&self) -> Option<&VpnExit> {
+        self.mobile_target.as_ref()
+    }
     pub fn has_enabled_channels(&self) -> bool {
-        let c = &self.active.config;
-        c.default_channel.enabled || c.residential_channels.iter().any(|ch| ch.enabled)
+        let eff = self.effective_config(&self.active.config);
+        eff.default_channel.enabled || eff.residential_channels.iter().any(|ch| ch.enabled)
     }
     pub fn can_start_current(&self) -> bool {
-        Self::snapshot_can_start(&self.active)
+        let eff = self.effective_config(&self.active.config);
+        let projected = Snapshot {
+            config: eff,
+            nodes: self.active.nodes.clone(),
+            samples: self.active.samples.clone(),
+        };
+        Self::snapshot_can_start(&projected)
     }
     pub fn can_resume(store: &Store) -> bool {
         let snapshot = match store.load_readonly::<Option<Snapshot>>(LKG) {
@@ -150,7 +179,18 @@ impl<E: EngineAdapter> VoboCore<E> {
             },
             Err(_) => return false,
         };
-        Self::snapshot_can_start(&snapshot)
+        let target = match store.load_readonly::<Option<MobileState>>(MOBILE) {
+            Ok(Some(m)) => m.target,
+            Ok(None) => infer_legacy_mobile_target(&snapshot.config),
+            Err(_) => return false,
+        };
+        let eff = effective_config_for(Topology::SingleInstance, &snapshot.config, target.as_ref());
+        let projected = Snapshot {
+            config: eff,
+            nodes: snapshot.nodes,
+            samples: snapshot.samples,
+        };
+        Self::snapshot_can_start(&projected)
     }
     fn snapshot_can_start(snapshot: &Snapshot) -> bool {
         let c = &snapshot.config;
@@ -159,13 +199,21 @@ impl<E: EngineAdapter> VoboCore<E> {
         let default_ok = c.default_channel.enabled
             && (c.default_channel.mode == Mode::Direct || has_enabled_sub || has_default_nodes);
         let res_ok = c.residential_channels.iter().any(|ch| {
+            let transit_sub_ok = match &ch.transit {
+                Transit::Direct => true,
+                Transit::FollowDefault => has_enabled_sub,
+                Transit::SelectedSubscriptions {
+                    subscription_ids, ..
+                } => c
+                    .subscriptions
+                    .iter()
+                    .any(|s| s.enabled && subscription_ids.contains(&s.id)),
+            };
             ch.enabled
                 && c.exits
                     .iter()
                     .any(|e| e.id == ch.exit_id && !e.server.is_empty() && e.port > 0)
-                && (ch.transit == Transit::Direct
-                    || has_enabled_sub
-                    || !pool(c, &snapshot.nodes, Some(&ch.transit), true).is_empty())
+                && (transit_sub_ok || !pool(c, &snapshot.nodes, Some(&ch.transit), true).is_empty())
         });
         default_ok || res_ok
     }
@@ -227,6 +275,71 @@ impl<E: EngineAdapter> VoboCore<E> {
     pub fn engine_mut(&mut self) -> &mut E {
         &mut self.engine
     }
+    fn compute_vpn_status(&self) -> VpnStatus {
+        let target = self.mobile_target.clone();
+        if !self.started {
+            return VpnStatus {
+                target,
+                phase: VpnPhase::Disconnected,
+                locked_reason: None,
+            };
+        }
+        match &self.mobile_target {
+            Some(VpnExit::Default) => {
+                let ch = &self.status.default_channel;
+                let (phase, locked_reason) = if ch.locked && ch.locked_reason.is_some() {
+                    (VpnPhase::Blocked, ch.locked_reason.clone())
+                } else if ch.locked {
+                    (VpnPhase::Verifying, None)
+                } else {
+                    (VpnPhase::Connected, None)
+                };
+                VpnStatus {
+                    target,
+                    phase,
+                    locked_reason,
+                }
+            }
+            Some(VpnExit::Residential(id)) => {
+                if let Some(ch) = self.status.residential_channels.iter().find(|c| &c.id == id) {
+                    let (phase, locked_reason) = if ch.locked && ch.locked_reason.is_some() {
+                        (VpnPhase::Blocked, ch.locked_reason.clone())
+                    } else if ch.locked {
+                        (VpnPhase::Verifying, None)
+                    } else {
+                        (VpnPhase::Connected, None)
+                    };
+                    VpnStatus {
+                        target,
+                        phase,
+                        locked_reason,
+                    }
+                } else {
+                    VpnStatus {
+                        target,
+                        phase: VpnPhase::Blocked,
+                        locked_reason: Some(DiagnosticLayer::Engine),
+                    }
+                }
+            }
+            None => VpnStatus {
+                target: None,
+                phase: VpnPhase::Disconnected,
+                locked_reason: None,
+            },
+        }
+    }
+    fn sync_status_meta(&mut self) {
+        self.status.system_proxy = SystemProxyStatus {
+            active: self.guard.port().is_some(),
+            port: self.guard.port(),
+        };
+        if self.compiler.topology == Topology::SingleInstance {
+            self.status.vpn = Some(self.compute_vpn_status());
+        } else {
+            self.status.vpn = None;
+        }
+    }
     fn notify(&mut self, issues: Vec<DiagnosticLayer>) {
         let diagnostic = healer::diagnose(issues);
         if diagnostic != self.status.diagnostic
@@ -242,7 +355,96 @@ impl<E: EngineAdapter> VoboCore<E> {
         } else {
             RunState::Running
         };
+        self.sync_status_meta();
         self.events.send_replace(self.status.clone());
+    }
+    pub async fn connect_vpn(&mut self, target: VpnExit) -> Result<()> {
+        ensure!(
+            self.compiler.topology == Topology::SingleInstance,
+            "ConnectVpn requires single-instance topology"
+        );
+        let eff = effective_config_for(Topology::SingleInstance, &self.active.config, Some(&target));
+        let check_snap = Snapshot {
+            config: eff.clone(),
+            nodes: self.active.nodes.clone(),
+            samples: self.active.samples.clone(),
+        };
+        ensure!(
+            Self::snapshot_can_start(&check_snap),
+            "Cannot start selected VPN exit with current config"
+        );
+        let units = self
+            .compiler
+            .compile(&eff, &self.active.nodes, &self.active.samples)?;
+        for u in &units {
+            self.engine.validate(u)?;
+        }
+        let switching = self.started && self.mobile_target.as_ref() != Some(&target);
+        let label = match &target {
+            VpnExit::Default => "Default".to_string(),
+            VpnExit::Residential(id) => self
+                .active
+                .config
+                .residential_channels
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| format!("Residential ({})", c.name))
+                .unwrap_or_else(|| format!("Residential ({id})")),
+        };
+        self.mobile_target = Some(target.clone());
+        self.store.save(
+            MOBILE,
+            &MobileState {
+                target: Some(target),
+            },
+        )?;
+        self.generation = self.generation.wrapping_add(1);
+        self.checks.clear();
+        self.next_sample = 0;
+        self.force = true;
+        if switching {
+            self.status.vpn = Some(VpnStatus {
+                target: self.mobile_target.clone(),
+                phase: VpnPhase::Switching,
+                locked_reason: None,
+            });
+            self.events.send_replace(self.status.clone());
+        }
+        if let Err(e) = self.publish(self.active.clone()).await {
+            if switching {
+                // Fail closed: never silently revert to a different exit after locking into a switch.
+                let _ = self.stop();
+            }
+            return Err(e);
+        }
+        let _ = self
+            .diagnostics
+            .log("info", &format!("Connected VPN exit: {label}"));
+        Ok(())
+    }
+    /// Immediately locks an active residential VPN channel to REJECT before re-verification
+    /// across physical network transitions (Wi-Fi <-> Cellular).
+    pub async fn lock_residential_on_network_change(&mut self) {
+        if !self.started || self.compiler.topology != Topology::SingleInstance {
+            return;
+        }
+        let Some(VpnExit::Residential(id)) = self.mobile_target.clone() else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.checks.clear();
+        if let Some(u) = self.units.iter().find(|u| u.id == "default") {
+            let _ = Controller::from(u)
+                .select(&crate::rules::data(&id), "REJECT")
+                .await;
+        }
+        if let Some(ch) = self.status.residential_channels.iter_mut().find(|c| c.id == id) {
+            ch.locked = true;
+            ch.locked_reason = None;
+        }
+        self.force = true;
+        self.next_sample = 0;
+        self.notify(vec![]);
     }
     pub async fn start(&mut self) -> Result<()> {
         if self.started {
@@ -312,15 +514,22 @@ impl<E: EngineAdapter> VoboCore<E> {
                         .any(|n| &n.id == pinned)
             });
         if !self.started && self.units.is_empty() {
-            let d = &next.config.default_channel;
+            let eff = self.effective_config(&next.config);
+            let d = &eff.default_channel;
             if d.enabled && d.take_system_proxy {
                 ensure!(
                     local_host(&d.listen_host) == "127.0.0.1" && d.auth.is_none(),
                     "system proxy needs unauthenticated loopback"
                 );
             }
-            self.compiler
-                .compile(&next.config, &next.nodes, &next.samples)?;
+            self.compiler.compile(&eff, &next.nodes, &next.samples)?;
+            if self.compiler.topology == Topology::SingleInstance
+                && let Some(VpnExit::Residential(id)) = &self.mobile_target
+                && !next.config.residential_channels.iter().any(|c| &c.id == id)
+            {
+                self.mobile_target = None;
+                self.store.save(MOBILE, &MobileState { target: None })?;
+            }
             if sub_changed {
                 self.selector = Selector::default();
                 self.store.save(SELECTED, &self.selector)?;
@@ -328,6 +537,20 @@ impl<E: EngineAdapter> VoboCore<E> {
                 self.selector.pinned = None;
                 self.store.save(SELECTED, &self.selector)?;
             }
+            self.store.save(CONFIG, &next.config)?;
+            self.store.save(LKG, &next)?;
+            self.configs.send_replace(next.config.clone());
+            self.active = next;
+            self.notify(vec![]);
+            return Ok(());
+        }
+        if self.compiler.topology == Topology::SingleInstance
+            && let Some(VpnExit::Residential(id)) = &self.mobile_target
+            && !next.config.residential_channels.iter().any(|c| &c.id == id)
+        {
+            self.mobile_target = None;
+            self.store.save(MOBILE, &MobileState { target: None })?;
+            self.stop()?;
             self.store.save(CONFIG, &next.config)?;
             self.store.save(LKG, &next)?;
             self.configs.send_replace(next.config.clone());
@@ -359,9 +582,10 @@ impl<E: EngineAdapter> VoboCore<E> {
             || sub_changed
             || fallback_changed
             || self.active.config.policy.sample_interval_secs != old_sample_interval;
+        let eff_active = self.effective_config(&self.active.config);
         if self.started
-            && self.active.config.default_channel.enabled
-            && self.active.config.default_channel.mode != Mode::Direct
+            && eff_active.default_channel.enabled
+            && eff_active.default_channel.mode != Mode::Direct
             && (selection_changed || self.status.default_channel.locked)
         {
             need_sample |= self.reselect_default(now()).await;
@@ -377,7 +601,8 @@ impl<E: EngineAdapter> VoboCore<E> {
         let Some(u) = self.units.iter().find(|u| u.id == "default") else {
             return false;
         };
-        let c = &self.active.config;
+        let eff = self.effective_config(&self.active.config);
+        let c = &eff;
         let d = &c.default_channel;
         if !d.enabled || d.mode == Mode::Direct {
             return false;
@@ -448,15 +673,16 @@ impl<E: EngineAdapter> VoboCore<E> {
         need_sample
     }
     async fn publish(&mut self, next: Snapshot) -> Result<()> {
+        let eff = self.effective_config(&next.config);
         let c = &next.config;
-        let d = &c.default_channel;
+        let d = &eff.default_channel;
         if d.enabled && d.take_system_proxy {
             ensure!(
                 local_host(&d.listen_host) == "127.0.0.1" && d.auth.is_none(),
                 "system proxy needs unauthenticated loopback"
             );
         }
-        let mut units = self.compiler.compile(c, &next.nodes, &next.samples)?;
+        let mut units = self.compiler.compile(&eff, &next.nodes, &next.samples)?;
         if self.compiler.topology == Topology::MultiProcess {
             self.preserve_residential_units(&next, &mut units, now());
         }
@@ -537,8 +763,17 @@ impl<E: EngineAdapter> VoboCore<E> {
             })
             .collect();
         let t = now();
+        let region_pool: Vec<&ProxyNode> = if !d.enabled && self.compiler.topology == Topology::SingleInstance {
+            eff.residential_channels
+                .iter()
+                .find(|ch| ch.enabled)
+                .map(|ch| pool(&eff, &next.nodes, Some(&ch.transit), true))
+                .unwrap_or_default()
+        } else {
+            pool(&eff, &next.nodes, None, false)
+        };
         self.status.available_regions = region::counts_with_samples(
-            pool(c, &next.nodes, None, false)
+            region_pool
                 .into_iter()
                 .filter(|n| self.selector.ready(&n.id, t)),
             &next.samples,
@@ -623,7 +858,8 @@ impl<E: EngineAdapter> VoboCore<E> {
         result
     }
     fn local_default_proxy(&self) -> Result<Option<String>> {
-        let d = &self.active.config.default_channel;
+        let eff = self.effective_config(&self.active.config);
+        let d = &eff.default_channel;
         if !self.started || !d.enabled || !self.units.iter().any(|u| u.id == "default") {
             return Ok(None);
         }
@@ -632,6 +868,26 @@ impl<E: EngineAdapter> VoboCore<E> {
             std::net::SocketAddr::new(local_host(&d.listen_host).parse()?, d.port)
         ))?;
         if let Some(a) = &d.auth {
+            url.set_username(&a.username)
+                .map_err(|_| anyhow::anyhow!("username"))?;
+            url.set_password(Some(&a.password))
+                .map_err(|_| anyhow::anyhow!("password"))?;
+        }
+        Ok(Some(url.to_string()))
+    }
+    fn local_residential_proxy(&self, id: &str) -> Result<Option<String>> {
+        let eff = self.effective_config(&self.active.config);
+        let Some(ch) = eff.residential_channels.iter().find(|c| c.id == id && c.enabled) else {
+            return Ok(None);
+        };
+        if !self.started || self.units.is_empty() {
+            return Ok(None);
+        }
+        let mut url = url::Url::parse(&format!(
+            "http://{}",
+            std::net::SocketAddr::new(local_host(&ch.listen_host).parse()?, ch.port)
+        ))?;
+        if let Some(a) = &ch.auth {
             url.set_username(&a.username)
                 .map_err(|_| anyhow::anyhow!("username"))?;
             url.set_password(Some(&a.password))
@@ -751,15 +1007,19 @@ impl<E: EngineAdapter> VoboCore<E> {
         result
     }
     fn names(&self, now: u64) -> Vec<String> {
-        let c = &self.active.config;
+        let eff = self.effective_config(&self.active.config);
         let nodes = &self.active.nodes;
-        let mut ids: BTreeSet<_> = pool(c, nodes, None, false)
-            .iter()
-            .map(|n| n.id.clone())
-            .collect();
-        for ch in c.residential_channels.iter().filter(|ch| ch.enabled) {
+        let mut ids: BTreeSet<_> = if eff.default_channel.enabled {
+            pool(&eff, nodes, None, false)
+                .iter()
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        for ch in eff.residential_channels.iter().filter(|ch| ch.enabled) {
             ids.extend(
-                pool(c, nodes, Some(&ch.transit), true)
+                pool(&eff, nodes, Some(&ch.transit), true)
                     .iter()
                     .map(|n| n.id.clone()),
             );
@@ -773,18 +1033,19 @@ impl<E: EngineAdapter> VoboCore<E> {
             return Ok(());
         };
         let ctrl = Controller::from(u);
-        let c = &self.active.config;
+        let eff = self.effective_config(&self.active.config);
+        let c = &eff;
         let nodes = &self.active.nodes;
         for id in names {
             self.selector
                 .record(&id, samples.contains_key(&id), now, &c.policy);
         }
-        let ranked = self
-            .selector
-            .rank(pool(c, nodes, None, true), &samples, &c.policy, now);
-        let previous = self.selector.current.clone();
-        let selected = self.selector.choose(&ranked, &samples, &c.policy, now);
         if c.default_channel.enabled {
+            let ranked = self
+                .selector
+                .rank(pool(c, nodes, None, true), &samples, &c.policy, now);
+            let previous = self.selector.current.clone();
+            let selected = self.selector.choose(&ranked, &samples, &c.policy, now);
             ctrl.select("default", selected.as_deref().unwrap_or("REJECT"))
                 .await?;
             if let Some(old) = previous
@@ -813,7 +1074,7 @@ impl<E: EngineAdapter> VoboCore<E> {
             next.samples = samples;
             let next_units =
                 self.compiler
-                    .compile(&next.config, &next.nodes, &next.samples)?;
+                    .compile(&eff, &next.nodes, &next.samples)?;
             if next_units != self.units && self.needs_resample(&next_units, &next.samples, now) {
                 self.publish(next).await?;
             } else {
@@ -836,8 +1097,17 @@ impl<E: EngineAdapter> VoboCore<E> {
             }
         }
         self.status.healthy_by_subscription = healthy_by_sub;
+        let region_pool: Vec<&ProxyNode> = if !c.default_channel.enabled && self.compiler.topology == Topology::SingleInstance {
+            c.residential_channels
+                .iter()
+                .find(|ch| ch.enabled)
+                .map(|ch| pool(c, &self.active.nodes, Some(&ch.transit), true))
+                .unwrap_or_default()
+        } else {
+            pool(c, &self.active.nodes, None, false)
+        };
         self.status.available_regions = region::counts_with_samples(
-            pool(&self.active.config, &self.active.nodes, None, false)
+            region_pool
                 .into_iter()
                 .filter(|n| {
                     self.active.samples.get(&n.id).is_some_and(|&d| d > 0)
@@ -1045,7 +1315,8 @@ impl<E: EngineAdapter> VoboCore<E> {
             if generation != this.generation {
                 return Ok(());
             }
-            let d = &this.active.config.default_channel;
+            let eff = this.effective_config(&this.active.config);
+            let d = &eff.default_channel;
             if d.enabled
                 && d.mode != Mode::Direct
                 && this.status.default_channel.locked
@@ -1158,6 +1429,7 @@ impl<E: EngineAdapter> VoboCore<E> {
             }
             CoreCommand::Start => self.start().await?,
             CoreCommand::Stop => self.stop()?,
+            CoreCommand::ConnectVpn(target) => self.connect_vpn(target).await?,
             CoreCommand::Apply(c) => self.apply(*c).await?,
             CoreCommand::Refresh(id) => self.refresh(&id).await?,
             CoreCommand::Check => {
@@ -1165,6 +1437,53 @@ impl<E: EngineAdapter> VoboCore<E> {
                 let _ = self.diagnostics.log("info", "Triggered route recheck");
             }
             CoreCommand::ConnectivityCheck => {
+                if self.compiler.topology == Topology::SingleInstance
+                    && self.started
+                    && let Some(VpnExit::Residential(id)) = self.mobile_target.clone()
+                {
+                    let locked = self
+                        .status
+                        .residential_channels
+                        .iter()
+                        .find(|c| c.id == id)
+                        .is_none_or(|c| c.locked);
+                    if locked {
+                        let results: Vec<_> = ["google", "github", "domestic", "exit_ip"]
+                            .into_iter()
+                            .map(|target| ProbeTargetResult {
+                                id: target.into(),
+                                ok: false,
+                                error: Some("blocked".into()),
+                                ..Default::default()
+                            })
+                            .collect();
+                        let _ = self
+                            .diagnostics
+                            .log("info", "Connectivity (residential): blocked");
+                        return Ok(CoreReply::Connectivity(results));
+                    }
+                    let proxy = self.local_residential_proxy(&id)?;
+                    let results = prober::connectivity(proxy.as_deref()).await;
+                    let summary = results
+                        .iter()
+                        .map(|r| {
+                            if r.ok {
+                                if let Some(detail) = &r.detail {
+                                    format!("{}={} ({}ms)", r.id, detail, r.latency_ms.unwrap_or(0))
+                                } else {
+                                    format!("{}={}ms", r.id, r.latency_ms.unwrap_or(0))
+                                }
+                            } else {
+                                format!("{}=err({})", r.id, r.error.as_deref().unwrap_or("fail"))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = self
+                        .diagnostics
+                        .log("info", &format!("Connectivity (residential): {summary}"));
+                    return Ok(CoreReply::Connectivity(results));
+                }
                 let proxy = self.local_default_proxy()?;
                 let via = if proxy.is_some() { "proxy" } else { "direct" };
                 let results = prober::connectivity(proxy.as_deref()).await;
@@ -1344,10 +1663,32 @@ impl<E: EngineAdapter> VoboCore<E> {
     }
     fn node_infos(&self) -> Vec<NodeInfo> {
         let t = now();
-        let c = &self.active.config;
-        let current = self.status.default_channel.current_node.as_deref();
-        let pinned = self.selector.pinned.as_deref();
-        let mut nodes: Vec<NodeInfo> = pool(c, &self.active.nodes, None, true)
+        let eff = self.effective_config(&self.active.config);
+        let c = &eff;
+        let active_res = (self.compiler.topology == Topology::SingleInstance
+            && !c.default_channel.enabled)
+            .then(|| c.residential_channels.iter().find(|ch| ch.enabled))
+            .flatten();
+        let current = if let Some(ch) = active_res {
+            self.status
+                .residential_channels
+                .iter()
+                .find(|s| s.id == ch.id)
+                .and_then(|s| s.current_node.as_deref())
+        } else {
+            self.status.default_channel.current_node.as_deref()
+        };
+        let pinned = if active_res.is_some() {
+            None
+        } else {
+            self.selector.pinned.as_deref()
+        };
+        let eligible = if let Some(ch) = active_res {
+            pool(c, &self.active.nodes, Some(&ch.transit), true)
+        } else {
+            pool(c, &self.active.nodes, None, true)
+        };
+        let mut nodes: Vec<NodeInfo> = eligible
             .into_iter()
             .map(|n| {
                 let latency_ms = self.active.samples.get(&n.id).copied().filter(|&ms| ms > 0);
@@ -1420,7 +1761,8 @@ impl<E: EngineAdapter> VoboCore<E> {
                 .diagnostics
                 .log("info", "Resumed automatic node selection");
         }
-        if self.started && self.active.config.default_channel.enabled {
+        let eff = self.effective_config(&self.active.config);
+        if self.started && eff.default_channel.enabled {
             let ctrl = self
                 .units
                 .iter()
@@ -1429,7 +1771,7 @@ impl<E: EngineAdapter> VoboCore<E> {
             if let Some(ctrl) = ctrl {
                 let t = now();
                 if let Some(id) = node_id {
-                    let c = &self.active.config;
+                    let c = &eff;
                     let eligible = pool(c, &self.active.nodes, None, true);
                     let in_pool = eligible.iter().any(|n| n.id == id);
                     let ranked = self
@@ -1469,6 +1811,11 @@ impl<E: EngineAdapter> VoboCore<E> {
     }
     async fn update_rules_now(&mut self) -> Result<()> {
         ensure!(self.started, "start Vobo before updating rules");
+        let eff = self.effective_config(&self.active.config);
+        ensure!(
+            eff.default_channel.enabled,
+            "rule updates are paused while residential exclusive mode is active"
+        );
         let dir = self.compiler.rule_dir.clone().context("no rule baseline")?;
         let root = dir.parent().context("missing rule root")?.to_owned();
         let proxy = self.healthy_proxy()?;
@@ -1497,8 +1844,9 @@ impl<E: EngineAdapter> VoboCore<E> {
         std::fs::rename(candidate.path(), &path)?;
         self.compiler.rule_dir = Some(path.clone());
         let result: Result<()> = async {
+            let eff = self.effective_config(&self.active.config);
             let compiled = self.compiler.compile(
-                &self.active.config,
+                &eff,
                 &self.active.nodes,
                 &self.active.samples,
             )?;
@@ -1573,7 +1921,8 @@ impl<E: EngineAdapter> VoboCore<E> {
                 return Ok(());
             };
             let mut this = core.lock().await;
-            let d = &this.active.config.default_channel;
+            let eff = this.effective_config(&this.active.config);
+            let d = &eff.default_channel;
             if !this.started
                 || !d.enabled
                 || d.mode != Mode::Smart
@@ -1650,6 +1999,50 @@ impl<E: EngineAdapter> VoboCore<E> {
             tokio::select! {_=cycles=>(),_=updates=>()}
         })
     }
+}
+fn infer_legacy_mobile_target(c: &CoreConfig) -> Option<VpnExit> {
+    let enabled_res: Vec<&ResidentialChannelConfig> = c
+        .residential_channels
+        .iter()
+        .filter(|ch| ch.enabled)
+        .collect();
+    match (c.default_channel.enabled, enabled_res.as_slice()) {
+        (true, []) => Some(VpnExit::Default),
+        (false, [only]) => Some(VpnExit::Residential(only.id.clone())),
+        _ => None,
+    }
+}
+fn effective_config_for(
+    topology: Topology,
+    raw: &CoreConfig,
+    target: Option<&VpnExit>,
+) -> CoreConfig {
+    if topology == Topology::MultiProcess {
+        return raw.clone();
+    }
+    let mut out = raw.clone();
+    out.default_channel.take_system_proxy = false;
+    match target {
+        Some(VpnExit::Default) => {
+            out.default_channel.enabled = true;
+            for ch in &mut out.residential_channels {
+                ch.enabled = false;
+            }
+        }
+        Some(VpnExit::Residential(id)) => {
+            out.default_channel.enabled = false;
+            for ch in &mut out.residential_channels {
+                ch.enabled = ch.id == *id;
+            }
+        }
+        None => {
+            out.default_channel.enabled = false;
+            for ch in &mut out.residential_channels {
+                ch.enabled = false;
+            }
+        }
+    }
+    out
 }
 fn file_mtime(path: &std::path::Path) -> Option<u64> {
     std::fs::metadata(path)

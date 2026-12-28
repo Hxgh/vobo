@@ -1,6 +1,14 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/config"
+	"github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/dns"
+)
 
 func TestIsLoopbackAddr(t *testing.T) {
 	cases := []struct {
@@ -39,5 +47,35 @@ func TestValidateTunState(t *testing.T) {
 	}
 	if err := validateTunState(-1, -1, true); err == nil {
 		t.Fatal("expected reload without start to fail")
+	}
+}
+
+func TestVerifyAndBindDnsProxies(t *testing.T) {
+	reject := adapter.NewProxy(outbound.NewReject())
+	cfg := &config.Config{
+		Proxies: map[string]constant.Proxy{"data-r1": reject},
+		DNS: &config.DNS{
+			NameServer: []dns.NameServer{
+				{Addr: "1.1.1.1:443", Net: "https", ProxyName: "data-r1"},
+			},
+		},
+	}
+	if err := verifyAndBindDnsProxies(cfg); err != nil {
+		t.Fatalf("expected valid dns proxy binding, got %v", err)
+	}
+	if cfg.DNS.NameServer[0].ProxyAdapter != reject {
+		t.Fatal("expected ProxyAdapter to be explicitly bound")
+	}
+
+	missing := &config.Config{
+		Proxies: map[string]constant.Proxy{},
+		DNS: &config.DNS{
+			NameServer: []dns.NameServer{
+				{Addr: "1.1.1.1:443", Net: "https", ProxyName: "data-missing"},
+			},
+		},
+	}
+	if err := verifyAndBindDnsProxies(missing); err == nil {
+		t.Fatal("expected missing dns proxy group to fail")
 	}
 }

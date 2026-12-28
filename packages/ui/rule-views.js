@@ -67,7 +67,7 @@ export function filterRules(rules = [], { action = "all", query = "", channels =
   });
 }
 
-export function openRuleEditor({ t, config, rule = null, onSave }) {
+export function openRuleEditor({ t, config, rule = null, singleVpn = false, onSave }) {
   const existing = rule ?? {
     id: uid(),
     enabled: true,
@@ -101,11 +101,24 @@ export function openRuleEditor({ t, config, rule = null, onSave }) {
     ["domain_keyword", t("keyword")],
     ["ip_cidr", t("cidr")],
   ]);
+  const existingResId =
+    existing.target && typeof existing.target === "object" && "residential" in existing.target
+      ? existing.target.residential
+      : null;
   const targets = [
     ["default_proxy", t("proxy")],
     ["direct", t("direct")],
     ["reject", t("reject")],
-    ...config.residential_channels.map((ch) => [{ residential: ch.id }, ch.name]),
+    ...(!singleVpn
+      ? config.residential_channels.map((ch) => [{ residential: ch.id }, ch.name])
+      : existingResId
+        ? [
+            [
+              { residential: existingResId },
+              config.residential_channels.find((ch) => ch.id === existingResId)?.name ?? t("missing_channel"),
+            ],
+          ]
+        : []),
   ];
   targetSelect = select(
     pair,
@@ -126,6 +139,8 @@ export function createRulesView({
   t,
   config,
   status,
+  singleVpn = false,
+  rulesPaused = false,
   filter = "all",
   query = "",
   foldOpen = false,
@@ -216,9 +231,10 @@ export function createRulesView({
   if (onFoldToggle) builtinFold.addEventListener("toggle", () => onFoldToggle(builtinFold.open));
 
   // Controls bar (single compact row on narrow <640px)
+  const hasResRules = allRules.some((r) => ruleTargetKind(r.target) === "residential");
   const filterOptions = [
     ["all", t("all_items")],
-    ["residential", t("filter_residential")],
+    ...(!singleVpn || hasResRules ? [["residential", t("filter_residential")]] : []),
     ["proxy", t("filter_proxy")],
     ["direct", t("filter_direct")],
     ["reject", t("filter_reject")],
@@ -379,5 +395,10 @@ export function createRulesView({
     listWrap.append(table, narrowList);
   }
 
-  return el("div", "tab-pane", builtinFold, controls, listWrap);
+  const nodes = [];
+  if (rulesPaused) {
+    nodes.push(el("div", "settings-note vpn-paused-banner", icon("shield"), el("span", "", t("vpn_rules_paused"))));
+  }
+  nodes.push(builtinFold, controls, listWrap);
+  return el("div", "tab-pane", ...nodes);
 }

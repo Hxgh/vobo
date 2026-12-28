@@ -9,6 +9,7 @@ import {
   createDefaultChannelCard,
   createRegionChips,
   createResidentialList,
+  createSingleVpnOverview,
 } from "./channel-views.js";
 import {
   createConnectionTable,
@@ -508,4 +509,44 @@ test("parseSyncPreview recognizes plain share code, raw JSON, encrypted bundle a
   assert.equal(parseSyncPreview("").kind, "empty");
   assert.equal(parseSyncPreview("not-a-sync-code").kind, "invalid");
   assert.equal(parseSyncPreview('{"hello":"world"}').kind, "invalid");
+});
+
+test("single_vpn overview renders radio exit switcher without local ports and desktop shows scope badges", ctx => {
+  mockDocument(ctx);
+  const t = k => k;
+  const selected = [];
+  const view = createSingleVpnOverview({
+    t,
+    defaultChannel: { id: "default", mode: "smart", port: 7890, enabled: true, running: false },
+    residentialChannels: [
+      { id: "r1", name: "US Home", port: 7898, transit: "follow_default", expected_ip: "203.0.113.1", exit_ip: "203.0.113.1", running: true, locked: false, latency_ms: 88, current_node: "HK-01" },
+    ],
+    vpn: { target: { kind: "residential", id: "r1" }, phase: "connected", locked_reason: null },
+    coreStopped: false,
+    regions: [{ code: "HK", name: "Hong Kong", count: 5, best_latency_ms: 60 }],
+    onSelectExit: target => selected.push(target),
+  });
+  const text = JSON.stringify(view);
+  assert.ok(!text.includes(":7890"), "mobile single_vpn must not render local default port");
+  assert.ok(!text.includes(":7898"), "mobile single_vpn must not render local residential port");
+  const radios = view.find("button").filter(b => b.attrs.role === "radio");
+  assert.equal(radios.length, 2);
+  assert.equal(radios[0].attrs["aria-checked"], "false");
+  assert.equal(radios[1].attrs["aria-checked"], "true");
+  radios[0].click();
+  assert.deepEqual(selected, [{ kind: "default" }]);
+
+  const deskCard = createDefaultChannelCard({
+    t,
+    channel: { id: "default", mode: "smart", port: 7890, enabled: true, running: true, take_system_proxy: true },
+    systemProxy: true,
+    systemProxyActive: true,
+  });
+  assert.ok(JSON.stringify(deskCard).includes("scope_sysproxy_active"));
+
+  const deskRes = createResidentialList({
+    t,
+    channels: [{ id: "r1", name: "US Home", port: 7898, ruleCount: 2, enabled: true, running: true }],
+  });
+  assert.ok(JSON.stringify(deskRes).includes("scope_port_and 2 scope_rules_unit"));
 });

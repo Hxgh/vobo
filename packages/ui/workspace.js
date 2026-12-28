@@ -5,6 +5,7 @@ import {
   channelLockMeta,
   createDefaultChannelCard,
   createResidentialList,
+  createSingleVpnOverview,
 } from "./channel-views.js";
 import { createNodesView } from "./node-views.js";
 import { createRulesView, openRuleEditor } from "./rule-views.js";
@@ -84,10 +85,12 @@ export async function createWorkspace({
   t,
   transport,
   systemProxy = false,
+  channelLayout = systemProxy ? "parallel_ports" : "single_vpn",
   hasSettings = false,
   canCameraScan = false,
   onChange = (_summary) => {},
 }) {
+  const isSingleVpn = channelLayout === "single_vpn";
   let status;
   let config;
   let busy = false;
@@ -199,6 +202,19 @@ export async function createWorkspace({
   const changeDefault = (patch) => run(() => commit((c) => Object.assign(c.default_channel, patch)));
   const power = () => changeDefault({ enabled: !config.default_channel.enabled });
 
+  async function connectExit(target) {
+    if (!config || !target) return;
+    if (typeof transport.connectVpn === "function") {
+      await run(async () => {
+        await transport.connectVpn(target);
+        status = await transport.getStatus();
+        render();
+      });
+      return;
+    }
+    await toggleCore();
+  }
+
   async function toggleCore() {
     if (!config || !status) return;
     const isRunning = status.state === "running" || status.state === "degraded";
@@ -208,6 +224,22 @@ export async function createWorkspace({
         status = await transport.getStatus();
         render();
       });
+      return;
+    }
+    if (!isRunning && isSingleVpn && typeof transport.connectVpn === "function") {
+      const existing = status.vpn?.target;
+      const validRes =
+        existing?.kind === "residential" &&
+        (config.residential_channels ?? []).some((c) => c.id === existing.id);
+      const target = validRes
+        ? existing
+        : (config.subscriptions ?? []).some((s) => s.enabled) ||
+            config.default_channel?.mode === "direct"
+          ? { kind: "default" }
+          : config.residential_channels?.[0]
+            ? { kind: "residential", id: config.residential_channels[0].id }
+            : { kind: "default" };
+      await connectExit(target);
       return;
     }
     if (!isRunning && typeof transport.start === "function") {
@@ -274,6 +306,7 @@ export async function createWorkspace({
     status,
     transport,
     canCameraScan,
+    singleVpn: isSingleVpn,
     onNotify: notify,
     commit,
     refresh,
@@ -479,7 +512,7 @@ export async function createWorkspace({
       onError: (msg) => { error.textContent = msg; },
     });
     if (qrWrap.childNodes.length) form.append(qrWrap);
-    const port = field(form, t("listen_port"), config.default_channel.port, "number");
+    const port = isSingleVpn ? null : field(form, t("listen_port"), config.default_channel.port, "number");
     const takeover = systemProxy ? toggle(form, t("takeover"), false) : () => false;
     const submit = el("button", "button primary", t("connect"));
     form.append(submit);
@@ -505,7 +538,7 @@ export async function createWorkspace({
             enabled: false,
             take_system_proxy: false,
             active_subscription_id: id,
-            port: +port.value,
+            port: port ? +port.value : c.default_channel.port,
           });
         });
         try {
@@ -519,9 +552,13 @@ export async function createWorkspace({
           }).catch(() => {});
           throw err;
         }
-        await commit((c) =>
-          Object.assign(c.default_channel, { enabled: true, take_system_proxy: takeover() }),
-        );
+        if (isSingleVpn && typeof transport.connectVpn === "function") {
+          await connectExit({ kind: "default" });
+        } else {
+          await commit((c) =>
+            Object.assign(c.default_channel, { enabled: true, take_system_proxy: takeover() }),
+          );
+        }
       }).finally(() => (submit.disabled = false));
     };
     return el("div", "welcome", form);
@@ -529,16 +566,22 @@ export async function createWorkspace({
 
   function menu(ch) {
     const item = (iconName, key, onSelect) => ({ icon: iconName, label: t(key), onSelect });
-    return [
+    const entries = [
       item("edit", "edit", () => run(() => residential(ctx(), ch))),
       item("shield", "verify", () => run(() => transport.check())),
-      item("copy", "copy_proxy", () =>
-        run(async () => {
-          const ok = await copyText(proxyUrl(ch));
-          if (!ok) throw Error(t("copy_manual"));
-          notify(t("copied"));
-        }),
-      ),
+    ];
+    if (!isSingleVpn) {
+      entries.push(
+        item("copy", "copy_proxy", () =>
+          run(async () => {
+            const ok = await copyText(proxyUrl(ch));
+            if (!ok) throw Error(t("copy_manual"));
+            notify(t("copied"));
+          }),
+        ),
+      );
+    }
+    entries.push(
       { sep: true },
       {
         ...item("trash", "delete", () => {
@@ -569,7 +612,8 @@ export async function createWorkspace({
         }),
         danger: true,
       },
-    ];
+    );
+    return entries;
   }
 
   function nodeCounts() {
@@ -591,6 +635,48 @@ export async function createWorkspace({
   }
 
   function renderStatusBar(resChannels) {
+    const ver = status?.version ? (String(status.version).startsWith("v") ? status.version : "v" + status.version) : "—";
+    if (isSingleVpn) {
+      const vpn = status?.vpn;
+      const phase = status?.state === "stopped" ? "disconnected" : (vpn?.phase ?? "disconnected");
+      const dotState =
+        phase === "connected"
+          ? "active"
+          : phase === "switching" || phase === "verifying"
+            ? "connecting"
+            : phase === "blocked"
+              ? "bad"
+              : "idle";
+      const phaseText =
+        phase === "connected"
+          ? t("active")
+          : phase === "switching"
+            ? t("vpn_phase_switching")
+            : phase === "verifying"
+              ? t("verifying")
+              : phase === "blocked"
+                ? t("vpn_phase_blocked")
+                : t("stopped");
+      const target = vpn?.target;
+      const exitLabel =
+        target?.kind === "residential"
+          ? resChannels.find((c) => c.id === target.id)?.name ?? t("res_short")
+          : t("default_channel");
+      const left = el(
+        "div",
+        "statusbar-group statusbar-left",
+        el("span", "statusbar-item", el("span", "state-dot " + dotState), el("span", "", phaseText)),
+        el("span", "meta-sep"),
+        el("span", "statusbar-item muted truncate", exitLabel),
+      );
+      const right = el(
+        "div",
+        "statusbar-group statusbar-right",
+        el("span", "statusbar-item mono muted", ver),
+      );
+      return el("footer", "statusbar", left, right);
+    }
+
     const runState = status?.state ?? (config?.default_channel?.enabled ? "running" : "stopped");
     const dotState =
       runState === "degraded" ? "bad" : runState === "running" ? "active" : runState === "starting" ? "connecting" : "idle";
@@ -600,7 +686,10 @@ export async function createWorkspace({
       el("span", "statusbar-item", el("span", "state-dot " + dotState), el("span", "", t(runState))),
     );
     if (systemProxy) {
-      const spOn = Boolean(config?.default_channel?.take_system_proxy);
+      const spOn =
+        status?.system_proxy != null
+          ? Boolean(status.system_proxy.active)
+          : Boolean(config?.default_channel?.take_system_proxy);
       left.append(
         el("span", "meta-sep statusbar-secondary"),
         el(
@@ -640,7 +729,6 @@ export async function createWorkspace({
       ),
     );
 
-    const ver = status?.version ? (String(status.version).startsWith("v") ? status.version : "v" + status.version) : "—";
     const right = el(
       "div",
       "statusbar-group statusbar-right",
@@ -682,7 +770,7 @@ export async function createWorkspace({
       ...dLive,
       ...d,
       running: !coreStopped && Boolean(dLive.running),
-      locked: !coreStopped && Boolean(d.enabled && dLive.locked),
+      locked: !coreStopped && Boolean(dLive.locked),
     };
     const subs = config.subscriptions ?? [];
     const single = subs.filter((s) => s.enabled).length === 1;
@@ -690,25 +778,52 @@ export async function createWorkspace({
       single && !coreStopped && regions.length > 0
         ? regions.reduce((n, r) => n + (r.count || 0), 0)
         : null;
+    const subProps = {
+      sources: subs.map((s) => ({
+        ...s,
+        refreshing: refreshingSubId === s.id,
+        healthy: status.healthy_by_subscription?.[s.id] ?? s.healthy ?? (s.enabled ? measured : null),
+      })),
+      primary: d.active_subscription_id,
+      onPrimary: (active_subscription_id) => changeDefault({ active_subscription_id }),
+      onRefresh: (id) => run(() => refresh(id)),
+      onAddSubscription: hasSettings ? undefined : () => openSubscriptionEditor(ctx()),
+      onManageSubscriptions: hasSettings ? undefined : () => subscriptions(ctx()),
+      onEditPolicy: hasSettings ? undefined : network,
+    };
+
+    if (isSingleVpn) {
+      return createSingleVpnOverview({
+        t,
+        defaultChannel: channel,
+        residentialChannels: resChannels,
+        vpn: status?.vpn ?? null,
+        coreStopped,
+        regions,
+        subscription: subProps,
+        onToggleCore: () => void toggleCore(),
+        onSelectExit: (target) => void connectExit(target),
+        onMode: (mode) => changeDefault({ mode }),
+        onRegions: (selected_regions) => changeDefault({ selected_regions }),
+        onUnpin: typeof transport.pinNode === "function" ? () => void pinNode(null) : undefined,
+        onVerify: () => void recheck(),
+        onApprove: (ch) => {
+          const raw = config.residential_channels.find((c) => c.id === ch.id);
+          if (raw) void run(() => residential(ctx(), raw));
+        },
+        onAddChannel: () => run(() => residential(ctx())),
+        menu: (ch) => menu(config.residential_channels.find((c) => c.id === ch.id)),
+      });
+    }
+
     const row1 = createDefaultChannelCard({
       t,
-      channel,
+      channel: { ...channel, locked: !coreStopped && Boolean(d.enabled && dLive.locked) },
       coreStopped,
       regions,
       systemProxy,
-      subscription: {
-        sources: subs.map((s) => ({
-          ...s,
-          refreshing: refreshingSubId === s.id,
-          healthy: status.healthy_by_subscription?.[s.id] ?? s.healthy ?? (s.enabled ? measured : null),
-        })),
-        primary: d.active_subscription_id,
-        onPrimary: (active_subscription_id) => changeDefault({ active_subscription_id }),
-        onRefresh: (id) => run(() => refresh(id)),
-        onAddSubscription: hasSettings ? undefined : () => openSubscriptionEditor(ctx()),
-        onManageSubscriptions: hasSettings ? undefined : () => subscriptions(ctx()),
-        onEditPolicy: hasSettings ? undefined : network,
-      },
+      systemProxyActive: Boolean(status?.system_proxy?.active),
+      subscription: subProps,
       onToggle: power,
       onMode: (mode) => changeDefault({ mode }),
       onRegions: (selected_regions) => changeDefault({ selected_regions }),
@@ -763,12 +878,17 @@ export async function createWorkspace({
     const lockedLive = coreStopped ? [] : liveRes.filter((ch) => ch.locked);
     const resChannels = cfgRes.map((c) => {
       const live = liveRes.find((s) => s.id === c.id);
+      const exitDef = (config.exits ?? []).find((e) => e.id === c.exit_id);
+      const ruleCount = rulesList.filter((r) => r.enabled && r.target?.residential === c.id).length;
       const ch = {
         ...c,
         ...live,
+        expected_ip: exitDef?.expected_ip ?? null,
+        ruleCount,
         running: !coreStopped && Boolean(live?.running),
-        locked: !coreStopped && Boolean(c.enabled && live?.locked),
+        locked: !coreStopped && Boolean(live?.locked),
       };
+      if (!isSingleVpn) ch.locked = !coreStopped && Boolean(c.enabled && live?.locked);
       ch.steps = routeSteps(t, ch, lockedLive.length === 1 ? status.diagnostic : null);
       return ch;
     });
@@ -851,10 +971,14 @@ export async function createWorkspace({
         onPin: typeof transport.pinNode === "function" ? (id) => void pinNode(id) : undefined,
       });
     } else if (activeTab === "rules") {
+      const rulesPaused =
+        isSingleVpn && !coreStopped && status?.vpn?.target?.kind === "residential";
       pane = createRulesView({
         t,
         config,
         status,
+        singleVpn: isSingleVpn,
+        rulesPaused,
         filter: rulesFilter,
         query: rulesQuery,
         foldOpen: rulesFoldOpen,
@@ -870,11 +994,15 @@ export async function createWorkspace({
         onFoldToggle: (open) => {
           rulesFoldOpen = open;
         },
-        onUpdateRules: typeof transport.updateRules === "function" ? () => void updateRules() : undefined,
+        onUpdateRules:
+          !rulesPaused && typeof transport.updateRules === "function"
+            ? () => void updateRules()
+            : undefined,
         onAddRule: () =>
           openRuleEditor({
             t,
             config,
+            singleVpn: isSingleVpn,
             onSave: (rule) => commit((c) => c.rules.push(rule)),
           }),
         onEditRule: (rule) =>
@@ -882,6 +1010,7 @@ export async function createWorkspace({
             t,
             config,
             rule,
+            singleVpn: isSingleVpn,
             onSave: (updated) =>
               commit((c) => {
                 const idx = c.rules.findIndex((r) => r.id === updated.id);

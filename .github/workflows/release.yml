@@ -282,11 +282,13 @@ jobs:
         if: steps.apk.outputs.signed == 'true'
         run: |
           mkdir android-meta
-          node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
-            --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
-            --expected-package io.vobo.client \
-            --expected-cert-sha256 beb657ca66f47134d7eda5814f76c5afd11ff38ae434551a220636a26eed1b83 \
-            --require-native-libs --out android-meta/android-meta.json
+          bt="$ANDROID_HOME/build-tools/36.1.0"
+          env -u ANDROID_HOME -u ANDROID_SDK_ROOT PATH="$bt:$PATH" \
+            node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
+              --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
+              --expected-package io.vobo.client \
+              --expected-cert-sha256 beb657ca66f47134d7eda5814f76c5afd11ff38ae434551a220636a26eed1b83 \
+              --require-native-libs --out android-meta/android-meta.json
       - name: Bundle GPL-3.0 corresponding upstream sources
         if: steps.apk.outputs.signed == 'true'
         env:
