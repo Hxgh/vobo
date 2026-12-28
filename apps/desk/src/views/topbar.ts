@@ -1,10 +1,9 @@
 import { el } from "@ui/dom.js";
 import { createBrandMark, icon, setIconButton } from "@ui/icons.js";
-import { getUpdatePercent, isActionableUpdateState } from "../kit/panel";
+import { describeUpdateTrigger, UPDATE_RING_CIRCUMFERENCE } from "../kit/panel";
 import type { Summary, Text, Update } from "../model/types";
 
 const NS = "http://www.w3.org/2000/svg";
-const RING_CIRCUMFERENCE = 64.403;
 
 function svgEl(tag: string, attrs: Record<string, string>) {
   const node = document.createElementNS(NS, tag);
@@ -46,8 +45,8 @@ export function topbar(
     cx: "12",
     cy: "12",
     r: "10.25",
-    "stroke-dasharray": String(RING_CIRCUMFERENCE),
-    "stroke-dashoffset": String(RING_CIRCUMFERENCE),
+    "stroke-dasharray": String(UPDATE_RING_CIRCUMFERENCE),
+    "stroke-dashoffset": String(UPDATE_RING_CIRCUMFERENCE),
   });
   const ring = svgEl("svg", {
     class: "kit-update-ring",
@@ -84,10 +83,9 @@ export function topbar(
 
   function setUpdate(next: Update) {
     lastUpdate = next;
-    const actionable = isActionableUpdateState(next);
-    updateBtn.hidden = !actionable;
-    if (!actionable) return;
-    const percent = getUpdatePercent(next);
+    const trig = describeUpdateTrigger(next);
+    updateBtn.hidden = !trig.visible;
+    if (!trig.visible) return;
     const labelKey: Record<string, string> = {
       available: "update_available",
       downloading: "downloading",
@@ -97,29 +95,23 @@ export function topbar(
       restart_required: "restart",
       error: "update_failed",
     };
-    const text = [t(labelKey[next.status] ?? "update_available"), next.version, percent == null ? "" : percent + "%"]
+    const text = [t(labelKey[next.status] ?? "update_available"), next.version ? `v${next.version}` : "", trig.percent == null ? "" : trig.percent + "%"]
       .filter(Boolean)
       .join(" · ");
     updateBtn.title = text;
     updateBtn.setAttribute("aria-label", text);
-    const isInstalling = next.status === "installing";
-    const isDownloading = next.status === "downloading";
-    const isIndeterminate = isDownloading && percent === null;
-    updateBtn.classList.toggle("is-ready", ["ready", "installing", "restart_required"].includes(next.status));
-    updateBtn.classList.toggle("is-installing", isInstalling);
-    updateBtn.classList.toggle("is-downloading", isDownloading);
-    updateBtn.classList.toggle("is-indeterminate", isIndeterminate);
-    updateBtn.classList.toggle("is-paused", next.status === "paused");
-    updateBtn.classList.toggle("is-error", next.status === "error");
-    const showRing =
-      isIndeterminate ||
-      (percent !== null && ["downloading", "paused", "ready", "installing", "restart_required"].includes(next.status));
-    ring.style.display = showRing ? "" : "none";
-    if (showRing) {
-      const ratio = isIndeterminate ? 0.28 : (percent ?? 0) / 100;
-      ringFill.setAttribute("stroke-dashoffset", String(RING_CIRCUMFERENCE * (1 - ratio)));
+    updateBtn.classList.toggle("is-ready", trig.tone === "ready" || trig.tone === "restart_required");
+    updateBtn.classList.toggle("is-installing", trig.tone === "installing");
+    updateBtn.classList.toggle("is-downloading", trig.tone === "downloading");
+    updateBtn.classList.toggle("is-indeterminate", trig.tone === "downloading" && trig.spinning);
+    updateBtn.classList.toggle("is-paused", trig.tone === "paused");
+    updateBtn.classList.toggle("is-error", trig.tone === "error");
+    ring.style.display = trig.showRing ? "" : "none";
+    if (trig.showRing) {
+      ringFill.setAttribute("stroke-dasharray", trig.ringDasharray);
+      ringFill.setAttribute("stroke-dashoffset", String(trig.ringOffset));
     }
-    updateDot.hidden = !["available", "ready", "restart_required", "error"].includes(next.status);
+    updateDot.hidden = !trig.showDot;
   }
 
   function draw({ first, state, runState, hasIssue, busy }: Summary) {

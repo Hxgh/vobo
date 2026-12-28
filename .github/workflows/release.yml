@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   meta:
-    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@9098aec9999d3d09d60320c29d162d179efb5914
     with:
       config_path: release.config.json
       tag: ${{ inputs.tag }}
@@ -275,7 +275,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: Hxgh/tauri-kit
-          ref: 82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+          ref: 9098aec9999d3d09d60320c29d162d179efb5914
           path: _tauri-kit
           persist-credentials: false
       - name: Verify APK identity, signature, manifest and 16 KB ZIP/ELF alignment
@@ -332,7 +332,7 @@ jobs:
   finalize:
     needs: [meta, check, desktop-windows, desktop-macos, mobile-android]
     if: needs.meta.outputs.publish_release == 'true'
-    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@82b5a4bfa43be79dbcf8797b85fbd19f2bf57b8f
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@9098aec9999d3d09d60320c29d162d179efb5914
     permissions:
       contents: write
       id-token: write

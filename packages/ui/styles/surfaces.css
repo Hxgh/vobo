@@ -22,7 +22,9 @@ dialog.dialog-wide {
 dialog[open] {
   display: flex;
   flex-direction: column;
-  animation: enter 160ms var(--ease);
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] { animation: enter 140ms var(--ease); }
 }
 dialog > form {
   display: flex;
@@ -620,8 +622,13 @@ dialog::backdrop {
 .timeline time { flex: none; font: var(--fs-xs) var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
 .timeline .icon { align-self: flex-start; margin-top: 3px; width: var(--ico-sm); height: var(--ico-sm); }
 #update-dialog { width: min(500px, calc(100vw - 32px)); }
+#update-dialog .dialog-header { padding: 12px 18px; }
 #update-dialog .dialog-footer { flex-wrap: wrap; }
 #update-dialog .text-action { margin-right: auto; }
+.update-head { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.update-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.update-meta { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+.update-meta:empty { display: none; }
 .update-version { font-size: var(--fs-xl); overflow-wrap: anywhere; }
 .update-progress {
   height: 5px;

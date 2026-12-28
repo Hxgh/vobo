@@ -432,8 +432,13 @@ export function openSettingsModal(dialog, opts) {
     dialog.focus();
   }
   if (opts.initialSection) scrollToSection(activeId, true);
+  const onBackdropClick = (event) => {
+    if (event.target === dialog) dialog.close();
+  };
+  dialog.addEventListener("click", onBackdropClick);
   const cleanup = () => {
     dialog.removeEventListener("close", cleanup);
+    dialog.removeEventListener("click", onBackdropClick);
     if (scrollRaf) {
       window.cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;

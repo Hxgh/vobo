@@ -5,9 +5,11 @@ import {
   bindDialogBackdropClose,
   formatBytes,
   formatShortDate,
+  formatUpdateProgress,
   formatVersionTransition,
-  getUpdatePercent,
+  isActionableUpdateState,
   renderReleaseNotes,
+  shouldAutoCloseUpdateModal,
 } from "../kit/panel";
 import type { Text, Update } from "../model/types";
 
@@ -32,7 +34,10 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
   dialog.setAttribute("aria-labelledby", "update-title");
   const title = el("h2");
   title.id = "update-title";
-  const header = el("div", "dialog-header", title);
+  const badge = el("span", "kit-badge");
+  const metaEl = el("span", "update-meta");
+  const head = el("div", "update-head", el("div", "update-title-row", title, badge), metaEl);
+  const header = el("div", "dialog-header", head);
   const body = el("div", "dialog-body");
   const footer = el("div", "dialog-footer");
   const error = el("p", "settings-note is-bad");
@@ -72,48 +77,65 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
   }
 
   function drawProgress() {
-    const percent = getUpdatePercent(state);
-    track.classList.toggle("is-indeterminate", percent === null);
+    const prog = formatUpdateProgress(state);
+    track.classList.toggle("is-indeterminate", prog.percent === null);
     track.classList.toggle("is-paused", state.status === "paused");
     track.setAttribute("aria-label", t("download_update"));
-    if (percent === null) track.removeAttribute("aria-valuenow");
-    else track.setAttribute("aria-valuenow", String(percent));
-    fill.style.width = percent === null ? "" : percent + "%";
-    amount.textContent = [formatBytes(state.downloaded) || "0 B", formatBytes(state.total)].filter(Boolean).join(" / ");
-    const speed = formatBytes(state.speed_bps);
-    rate.textContent = speed ? speed + "/s" : percent === null ? "" : percent + "%";
+    if (prog.percent === null) track.removeAttribute("aria-valuenow");
+    else track.setAttribute("aria-valuenow", String(prog.percent));
+    fill.style.width = prog.percent === null ? "" : prog.percent + "%";
+    amount.textContent = [prog.percent !== null ? `${prog.percent}%` : "", prog.transferred].filter(Boolean).join(" · ");
+    rate.textContent = prog.speed;
   }
 
   function render() {
     if (!dialog.open) return;
     const status = installing() ? "installing" : pending === "check_update" ? "checking" : state.status;
+    if (shouldAutoCloseUpdateModal({ status })) {
+      dialog.close();
+      return;
+    }
+
     title.textContent = t(updateLabels[status]);
-    header.replaceChildren(title);
+    const version = formatVersionTransition(state.current || release?.current || currentVersion(), state.version);
+    badge.textContent = version;
+    badge.hidden = !version;
+    const meta = [formatShortDate(release?.pub_date), formatBytes(state.size || state.total || release?.size || release?.total)]
+      .filter(Boolean)
+      .join(" · ");
+    metaEl.textContent = status === "available" || status === "ready" ? meta : "";
+    header.replaceChildren(head);
     if (!installing()) header.append(createIconButton({ icon: "close", title: t("close"), onClick: close }));
 
-    const version = formatVersionTransition(state.current || release?.current || currentVersion(), state.version);
-    const meta = [formatShortDate(release?.pub_date), formatBytes(state.size || state.total || release?.size || release?.total)];
-    const summary = el("div", "stack", el("strong", "update-version", version));
-    if (meta.some(Boolean)) summary.append(el("span", "muted", meta.filter(Boolean).join(" · ")));
-    body.replaceChildren(summary);
+    body.replaceChildren();
     if (status === "downloading" || status === "paused") {
       drawProgress();
       body.append(progress);
     }
-    if (status === "restart_required") body.append(el("p", "", t("restart_hint")));
-    if (release && !installing() && status !== "restart_required") {
+    if (status === "installing" || status === "checking") {
+      const indet = el("div", "update-progress is-indeterminate", el("span"));
+      indet.setAttribute("role", "progressbar");
+      body.append(indet);
+    }
+    if (status === "ready") {
+      body.append(el("div", "settings-note is-warn", t("update_ready_hint")));
+    }
+    if (status === "restart_required") {
+      body.append(el("div", "settings-note is-warn", t("restart_hint")));
+    }
+    if (release && (status === "available" || status === "ready")) {
       const notes = el("div", "update-notes-body");
       renderReleaseNotes(notes, release.notes, t("update_empty_notes"));
       body.append(el("div", "update-notes-panel", el("div", "settings-group-title", t("update_notes")), notes));
     }
     if (status === "error" && !error.textContent) error.textContent = state.message ?? "";
-    error.hidden = status === "restart_required";
-    body.append(error);
+    error.hidden = status === "restart_required" || !error.textContent;
+    if (!error.hidden) body.append(error);
 
     const link = button("text-action", "GitHub Releases", () => {
       const url = release?.release_url;
       void invoke("open_url", { url: url?.startsWith(RELEASES_PAGE_URL + "/") ? url : RELEASES_PAGE_URL })
-        .catch((e) => { error.textContent = String(e); });
+        .catch((e) => { error.textContent = String(e); render(); });
     });
     footer.replaceChildren(link);
     const action = (label: string, cmd: string, primary = true) => {
@@ -125,34 +147,40 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
       footer.append(button("button", t("update_later"), close));
       action("install_restart", "install_update");
     } else if (status === "restart_required") {
-      footer.append(button("button", t("close"), close));
-    } else if (status === "downloading" || status === "paused") {
+      footer.append(button("button primary", t("close"), close));
+    } else if (status === "downloading") {
       action("cancel", "cancel_update", false);
-      if (status === "paused") action("resume", "download_update");
-      else action("pause", "pause_update");
+      action("pause", "pause_update", false);
+    } else if (status === "paused") {
+      action("cancel", "cancel_update", false);
+      action("resume", "download_update");
     } else if (status === "available") {
+      footer.append(button("button", t("update_later"), close));
       action("download_update", "download_update");
     } else if (status === "error") {
+      footer.append(button("button", t("close"), close));
       const retry = state.stage === "install" ? "install_update"
         : state.stage === "download" ? "download_update" : "check_update";
       action("retry", retry);
-    } else if (status !== "installing" && status !== "checking") {
-      action("check_update", "check_update");
     }
   }
 
   return {
     open() {
-      if (dialog.open) return;
-      dialog.showModal();
-      if (state.status === "idle" || state.status === "up_to_date") void act("check_update");
-      else render();
+      if (!isActionableUpdateState(state)) return;
+      document.querySelector<HTMLDialogElement>("#settings-dialog[open]")?.close();
+      if (!dialog.open) dialog.showModal();
+      render();
     },
     update(next: Update) {
       const progressOnly = next.status === "downloading" && state.status === next.status && state.version === next.version;
       if (next.version !== release?.version) release = undefined;
       if (next.status === "available" || next.status === "ready") release = next;
       state = next;
+      if (dialog.open && shouldAutoCloseUpdateModal(next)) {
+        dialog.close();
+        return;
+      }
       if (progressOnly && dialog.open) drawProgress();
       else {
         error.textContent = "";

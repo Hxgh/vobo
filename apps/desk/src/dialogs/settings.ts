@@ -17,7 +17,7 @@ import {
   createSwitchControl,
   openSettingsModal,
 } from "@ui/settings.js";
-import { startUpdateLifecycle } from "../kit/panel";
+import { formatUpdateProgress, isActionableUpdateState, startUpdateLifecycle } from "../kit/panel";
 import { RELEASES_PAGE_URL, updateDialog, updateLabels } from "./update";
 import type { Preferences, Text, Update, WindowSizeSnapshot } from "../model/types";
 
@@ -108,12 +108,56 @@ export function settings(
 
   const updates = updateDialog(t, () => versionText, setUpdate);
 
+  function formatSettingsUpdateSub(u: Update) {
+    if (u.status === "downloading" || u.status === "paused") {
+      return formatUpdateProgress(u).detail || t(updateLabels[u.status]);
+    }
+    if (u.status === "error") return u.message || t("update_failed");
+    return [t(updateLabels[u.status]), u.version ? `v${u.version}` : ""].filter(Boolean).join(" · ");
+  }
+
   function setUpdate(next: Update) {
-    const changed = state.status !== next.status || state.version !== next.version;
+    const progressOnly = next.status === "downloading" && state.status === "downloading" && state.version === next.version;
+    const changed = state.status !== next.status || state.version !== next.version || state.message !== next.message;
     state = next;
     updates.update(next);
     onUpdate?.(next);
+    if (progressOnly) {
+      const subText = dialogEl?.open
+        ? dialogEl.querySelector<HTMLElement>('.settings-item-sub-text[data-update-status="1"]')
+        : null;
+      if (subText) subText.textContent = formatSettingsUpdateSub(next);
+      return;
+    }
     if (changed) redrawOpen?.();
+  }
+
+  async function checkUpdatesInline() {
+    if (
+      state.status === "checking" ||
+      state.status === "downloading" ||
+      state.status === "paused" ||
+      state.status === "ready" ||
+      state.status === "installing" ||
+      state.status === "restart_required"
+    ) {
+      if (isActionableUpdateState(state)) {
+        dialogEl?.close();
+        updates.open();
+      }
+      return;
+    }
+    setUpdate({ status: "checking" });
+    try {
+      const next = await invoke<Update>("check_update", { silent: false });
+      setUpdate(next);
+      if (isActionableUpdateState(next)) {
+        dialogEl?.close();
+        updates.open();
+      }
+    } catch (e) {
+      setUpdate({ status: "error", stage: "check", message: String(e) });
+    }
   }
 
   void getVersion().then((v) => {
@@ -840,8 +884,25 @@ export function settings(
     };
 
     const aboutSection = (redraw: () => void) => {
-      const canCheck = state.status === "idle" || state.status === "up_to_date";
-      const updateBtn = button("button", t(canCheck ? "check_update" : "update_details"), updates.open);
+      const actionable = isActionableUpdateState(state);
+      const isChecking = state.status === "checking";
+      const isInstalling = state.status === "installing";
+      const btnLabel = isChecking
+        ? t("checking")
+        : actionable
+          ? t("update_details")
+          : state.status === "error"
+            ? t("retry")
+            : t("check_update");
+      const updateBtn = button("button", btnLabel, () => {
+        if (actionable) {
+          dialog.close();
+          updates.open();
+        } else {
+          void checkUpdatesInline();
+        }
+      });
+      updateBtn.disabled = isChecking || isInstalling;
       updateBtn.dataset.settingFocus = "open-update";
       const openReleaseBtn = button("button", "GitHub Releases", () => {
         aboutError = "";
@@ -861,7 +922,8 @@ export function settings(
           createSettingsItem({
             title: versionTitle,
             titleAttrs: { "data-app-version": "1" },
-            sub: [t(updateLabels[state.status]), state.version].filter(Boolean).join(" · "),
+            sub: formatSettingsUpdateSub(state),
+            monoSub: state.status === "downloading" || state.status === "paused",
             subAttrs: { "data-update-status": "1" },
             badSub: state.status === "error",
             control: updateBtn,
