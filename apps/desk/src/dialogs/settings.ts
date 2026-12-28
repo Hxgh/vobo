@@ -271,9 +271,11 @@ export function settings(
       options: [string, string][],
       redraw: () => void,
       setErr?: (msg: string) => void,
+      sub?: string | null,
     ) =>
       createSettingsItem({
         title: t(label),
+        sub,
         control: createSelectControl({
           label: t(label),
           value: String(prefs[key]),
@@ -371,9 +373,40 @@ export function settings(
 
       const sizeText = windowSize ? `${windowSize.width} × ${windowSize.height}` : "—";
 
+      const headerItem = createSettingsItem({
+        title: t("header"),
+        sub: t("header_desc"),
+        control: createSelectControl({
+          label: t("header"),
+          value: prefs.header,
+          focusKey: "header",
+          options: [
+            ["standard", `${t("standard")} (52px)`],
+            ["compact", `${t("compact")} (40px)`],
+          ],
+          onChange: (v) =>
+            void save({ header: v as Preferences["header"] }, redraw, (msg) => (windowError = msg)),
+        }),
+      });
+
+      const closeBehaviorItem = createSettingsItem({
+        title: t("close_behavior"),
+        sub: prefs.tray ? t("close_tray_desc") : t("close_quit_desc"),
+        control: createSelectControl({
+          label: t("close_behavior"),
+          value: prefs.tray ? "tray" : "quit",
+          focusKey: "close_behavior",
+          options: [
+            ["tray", t("close_tray")],
+            ["quit", t("close_quit")],
+          ],
+          onChange: (v) => void save({ tray: v === "tray" }, redraw, (msg) => (windowError = msg)),
+        }),
+      });
+
       const autostartItem = createSettingsItem({
         title: t("auto_start"),
-        sub: autostartSupported ? null : t("autostart_uninstalled"),
+        sub: autostartSupported ? t("autostart_desc") : t("autostart_uninstalled"),
         control: createSwitchControl({
           checked: prefs.autostart,
           label: t("auto_start"),
@@ -383,34 +416,15 @@ export function settings(
         }),
       });
 
-      const trayItem = createSettingsItem({
-        title: t("tray"),
-        control: createSwitchControl({
-          checked: prefs.tray,
-          label: t("tray"),
-          focusKey: "tray",
-          onToggle: (v) => void save({ tray: v }, redraw, (msg) => (windowError = msg)),
-        }),
-      });
-
       return {
         id: "window",
-        label: t("window_group"),
+        label: t("window_launch_tab"),
         icon: "window",
         groups: [
           {
             title: t("window_group"),
             items: [
-              choice(
-                "header",
-                "header",
-                [
-                  ["standard", "standard"],
-                  ["compact", "compact"],
-                ],
-                redraw,
-                (msg) => (windowError = msg),
-              ),
+              headerItem,
               createSettingsItem({
                 title: t("window_size"),
                 sub: sizeText,
@@ -422,7 +436,7 @@ export function settings(
           },
           {
             title: t("behavior_group"),
-            items: [autostartItem, trayItem],
+            items: [closeBehaviorItem, autostartItem],
           },
         ],
         note: windowError ? noteBanner(windowError, "is-bad") : null,
@@ -961,16 +975,6 @@ export function settings(
             icon: "sliders",
             items: [
               choice(
-                "language",
-                "language",
-                [
-                  ["auto", "lang_auto"],
-                  ["zh-CN", "lang_zh"],
-                  ["en", "lang_en"],
-                ],
-                redraw,
-              ),
-              choice(
                 "theme",
                 "appearance",
                 [
@@ -979,6 +983,20 @@ export function settings(
                   ["dark", "theme_dark"],
                 ],
                 redraw,
+                undefined,
+                t("appearance_desc"),
+              ),
+              choice(
+                "language",
+                "language",
+                [
+                  ["auto", "lang_auto"],
+                  ["zh-CN", "lang_zh"],
+                  ["en", "lang_en"],
+                ],
+                redraw,
+                undefined,
+                t("language_desc"),
               ),
               choice(
                 "scale",
@@ -989,6 +1007,8 @@ export function settings(
                   ["lg", "scale_lg"],
                 ],
                 redraw,
+                undefined,
+                t("ui_scale_desc"),
               ),
             ],
             note: generalError ? noteBanner(generalError, "is-bad") : null,
