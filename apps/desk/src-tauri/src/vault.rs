@@ -21,7 +21,7 @@ pub fn read_existing_key(service: &str) -> KeyResult {
 #[cfg(windows)]
 pub fn read_existing_key(service: &str) -> KeyResult {
     use windows_sys::Win32::{Foundation::ERROR_NOT_FOUND, Security::Credentials::*};
-    let mut name: Vec<u16> = format!("{service}/store\0").encode_utf16().collect();
+    let name: Vec<u16> = format!("{service}/store\0").encode_utf16().collect();
     let mut entry = std::ptr::null_mut();
     // CredRead owns the returned allocation until CredFree. Only copy a complete key.
     unsafe {
