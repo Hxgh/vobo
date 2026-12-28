@@ -194,10 +194,27 @@ async fn offline_mrs_providers() -> Result<()> {
             let input = dir.join("input");
             std::fs::write(&input, format!("{pattern}\n"))?;
             let file = dir.join(format!("{name}.mrs"));
+            let mut cmd = std::process::Command::new(std::path::absolute(&binary)?);
+            cmd.env_clear().current_dir(&dir);
+            #[cfg(not(windows))]
+            for key in ["HOME", "TMPDIR"] {
+                if let Some(val) = std::env::var_os(key)
+                    && !val.is_empty()
+                {
+                    cmd.env(key, val);
+                }
+            }
+            #[cfg(windows)]
+            for key in ["SystemRoot", "WINDIR", "USERPROFILE", "TEMP", "TMP"] {
+                if let Some(val) = std::env::var_os(key)
+                    && !val.is_empty()
+                {
+                    cmd.env(key, val);
+                }
+            }
             assert!(
-                std::process::Command::new(&binary)
-                    .args(["convert-ruleset", behavior, "text"])
-                    .arg(input)
+                cmd.args(["convert-ruleset", behavior, "text"])
+                    .arg(&input)
                     .arg(&file)
                     .status()?
                     .success()

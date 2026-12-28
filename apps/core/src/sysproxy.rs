@@ -95,15 +95,21 @@ pub struct Native;
 mod mac {
     use super::*;
     use anyhow::Context;
+    pub(super) fn command(program: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new(program);
+        cmd.env_clear()
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .current_dir("/");
+        cmd
+    }
     fn run(args: &[&str]) -> Result<String> {
-        let o = std::process::Command::new("/usr/sbin/networksetup")
-            .args(args)
-            .output()?;
+        let o = command("/usr/sbin/networksetup").args(args).output()?;
         ensure!(o.status.success(), "networksetup failed");
         Ok(String::from_utf8(o.stdout)?)
     }
     fn active() -> Result<String> {
-        let route = std::process::Command::new("/sbin/route")
+        let route = command("/sbin/route")
             .args(["-n", "get", "default"])
             .output()?;
         let text = String::from_utf8(route.stdout)?;
@@ -359,6 +365,92 @@ mod tests {
         assert_eq!(state.lock().unwrap().0, original);
         assert!(guard.port().is_none());
         assert!(store.load::<Option<Backup>>(SYSTEM)?.is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sysproxy_command_isolates_env_and_cwd() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let out = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "sysproxy::tests::macos_sysproxy_command_stage_parent",
+                "--nocapture",
+            ])
+            .env("T3CODE_THREAD_ID", "thread-dirty-test")
+            .env("ANTIGRAVITY_AGENT", "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:7898")
+            .env("VOBO_TEST_SECRET", "secret-token")
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "sysproxy stage_parent failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn macos_sysproxy_command_stage_parent() -> Result<()> {
+        let exe = std::path::absolute(std::env::current_exe()?)?;
+        let exe = exe.to_str().expect("UTF-8 test binary path");
+        let out = mac::command(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "sysproxy::tests::macos_sysproxy_command_stage_dump",
+                "--nocapture",
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "sysproxy stage_dump failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = String::from_utf8(out.stdout)?;
+        let payload = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("VOBO_SYSPROXY_DUMP:"))
+            .expect("missing VOBO_SYSPROXY_DUMP marker");
+        let dump: serde_json::Value = serde_json::from_str(payload)?;
+        assert_eq!(dump["cwd"].as_str(), Some("/"));
+        let env_map = dump["env"].as_object().expect("missing env object");
+        assert_eq!(env_map.get("LANG").and_then(|v| v.as_str()), Some("C"));
+        assert_eq!(env_map.get("LC_ALL").and_then(|v| v.as_str()), Some("C"));
+        for k in env_map.keys() {
+            // CoreFoundation linked into the test binary synthesizes __CF_USER_TEXT_ENCODING
+            // during dyld init even when execve receives a cleared environment.
+            assert!(
+                matches!(k.as_str(), "LANG" | "LC_ALL" | "__CF_USER_TEXT_ENCODING"),
+                "unexpected env var inherited by child: {k} (all: {env_map:?})"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn macos_sysproxy_command_stage_dump() -> Result<()> {
+        let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
+        let env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        println!(
+            "VOBO_SYSPROXY_DUMP:{}",
+            serde_json::json!({"cwd": cwd, "env": env})
+        );
         Ok(())
     }
 }
