@@ -1,7 +1,13 @@
-import { el } from "./dom.js";
+import { el, button } from "./dom.js";
 import { createIconButton, icon } from "./icons.js";
 
 export const DIAG_LAYERS = ["network", "dns", "subscription", "transit", "residential", "ip_drift", "engine"];
+const PROBE_TARGETS = [
+  ["google", "probe_google"],
+  ["github", "probe_github"],
+  ["domestic", "probe_domestic"],
+  ["exit_ip", "probe_exit_ip"],
+];
 
 export function bytes(value) {
   if (!Number.isFinite(value) || value < 0) return "—";
@@ -14,9 +20,16 @@ export function bytes(value) {
   return value.toFixed(i ? 1 : 0) + " " + units[i];
 }
 
-export function createDiagnosticLayers({ t, diagnostic = null, failedLayers = [] }) {
-  const failed = new Set(failedLayers.filter(Boolean));
-  if (diagnostic?.layer) failed.add(diagnostic.layer);
+export function createDiagnosticLayers({
+  t,
+  diagnostic = null,
+  failedLayers = [],
+  state = "running",
+  hasResidential = true,
+}) {
+  const stopped = state === "stopped";
+  const failed = new Set(stopped ? [] : failedLayers.filter(Boolean));
+  if (!stopped && diagnostic?.layer) failed.add(diagnostic.layer);
   const strip = el("div", "diag-layers-strip");
   strip.setAttribute("role", "list");
   strip.setAttribute("aria-label", t("timeline"));
@@ -25,11 +38,21 @@ export function createDiagnosticLayers({ t, diagnostic = null, failedLayers = []
   for (let i = 0; i < DIAG_LAYERS.length; i++) {
     const key = DIAG_LAYERS[i];
     const isBad = failed.has(key);
+    const isNa = !isBad && !hasResidential && (key === "residential" || key === "ip_drift");
+    const isIdle = !isBad && stopped;
     if (isBad && !primaryIdx) primaryIdx = i + 1;
+    const cls =
+      "diag-layer-cell" +
+      (isBad ? " is-bad" : isIdle ? " is-idle" : isNa ? " is-na" : "");
+    const badge = isBad
+      ? icon("xCircle")
+      : isIdle || isNa
+        ? el("span", "diag-layer-dash mono", "—")
+        : icon("check");
     const cell = el(
       "div",
-      "diag-layer-cell" + (isBad ? " is-bad" : ""),
-      el("div", "diag-layer-head", el("span", "diag-layer-num mono", String(i + 1).padStart(2, "0")), icon(isBad ? "xCircle" : "check")),
+      cls,
+      el("div", "diag-layer-head", el("span", "diag-layer-num mono", String(i + 1).padStart(2, "0")), badge),
       el("span", "diag-layer-name truncate", t("diag_layer_" + (i + 1))),
     );
     cell.setAttribute("role", "listitem");
@@ -37,7 +60,15 @@ export function createDiagnosticLayers({ t, diagnostic = null, failedLayers = []
     strip.append(cell);
   }
 
-  const box = el("div", primaryIdx > 0 ? "diag-layers-box" : "diag-layers-box is-healthy", strip);
+  const box = el(
+    "div",
+    primaryIdx > 0
+      ? "diag-layers-box"
+      : stopped
+        ? "diag-layers-box is-idle"
+        : "diag-layers-box is-healthy",
+    strip,
+  );
   if (primaryIdx > 0) {
     const detail = diagnostic?.action || t("fix_" + primaryIdx);
     box.append(
@@ -50,6 +81,64 @@ export function createDiagnosticLayers({ t, diagnostic = null, failedLayers = []
     );
   }
   return box;
+}
+
+function probeErrorLabel(t, code) {
+  if (!code) return t("bad");
+  const key = "probe_err_" + code;
+  const translated = t(key);
+  return translated !== key ? translated : code;
+}
+
+export function createConnectivityStrip({ t, results = null, busy = false, onRun }) {
+  const byId = new Map((results ?? []).map((r) => [r.id, r]));
+  const pills = el("div", "diag-probe-pills");
+  for (const [id, labelKey] of PROBE_TARGETS) {
+    const item = byId.get(id);
+    let valText = "—";
+    let tone = "";
+    let tip = t(labelKey);
+    if (busy && !item) {
+      valText = "…";
+    } else if (item) {
+      if (item.ok) {
+        tone = " is-ok";
+        valText =
+          id === "exit_ip" && item.detail
+            ? item.detail
+            : item.latency_ms != null
+              ? `${item.latency_ms}ms`
+              : "OK";
+        tip = [
+          t(labelKey),
+          item.detail,
+          item.status_code ? `HTTP ${item.status_code}` : "",
+          item.latency_ms != null ? `${item.latency_ms}ms` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      } else {
+        tone = " is-bad";
+        valText = probeErrorLabel(t, item.error);
+        tip = [t(labelKey), valText, item.status_code ? `HTTP ${item.status_code}` : ""]
+          .filter(Boolean)
+          .join(" · ");
+      }
+    }
+    const pill = el(
+      "div",
+      "diag-probe-pill" + tone,
+      el("span", "diag-probe-label", t(labelKey)),
+      el("span", "diag-probe-val mono truncate", valText),
+    );
+    pill.title = tip;
+    pills.append(pill);
+  }
+  const runBtn = button("button sm diag-probe-btn", "", () => onRun?.());
+  runBtn.disabled = busy || !onRun;
+  if (busy) runBtn.classList.add("spinning");
+  runBtn.append(icon("refresh"), el("span", "", busy ? t("probe_running") : t("probe_run")));
+  return el("div", "diag-probe-bar", pills, runBtn);
 }
 
 // TrafficSnapshot rates are bytes/s, timestamps are seconds. Prefer exact host counters.
@@ -93,7 +182,7 @@ export function createTrafficChart({ t, capacity = 60 }) {
     for (const entry of series) {
       const { key, line, stats, arrow } = entry;
       const rates = history.map((s) => s[key]);
-      const exact = sample[key + "Total"];
+      const exact = sample[key + "_total"] ?? sample[key + "Total"];
       entry.estimate = exact ?? entry.estimate + rates.at(-1) * elapsed;
       const pts = rates.map((rate, i) => {
         const x = (600 * (size - history.length + i)) / (size - 1);

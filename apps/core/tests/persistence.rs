@@ -151,3 +151,27 @@ fn encrypted_migration_and_authentication() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn legacy_encrypted_migrates_to_plain_json() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sealed = Store::encrypted(dir.path(), [9; 32])?;
+    sealed.save(CONFIG, &CoreConfig::default())?;
+    sealed.save(SYSTEM, &"snap")?;
+    assert!(Store::has_legacy_files(dir.path()));
+    // Wrong key fails without corrupting files.
+    assert!(
+        Store::plain_with_legacy(dir.path(), Some([1; 32]))?
+            .migrate_all_legacy()
+            .is_err()
+    );
+    assert!(Store::has_legacy_files(dir.path()));
+    // Valid legacy key migrates all files to plain 0600 JSON.
+    let migrated = Store::plain_with_legacy(dir.path(), Some([9; 32]))?;
+    assert_eq!(migrated.migrate_all_legacy()?, 2);
+    assert!(!Store::has_legacy_files(dir.path()));
+    // Subsequent opens need no key at all.
+    let plain = Store::new(dir.path())?;
+    assert_eq!(plain.load::<CoreConfig>(CONFIG)?, CoreConfig::default());
+    assert_eq!(plain.load::<String>(SYSTEM)?, "snap");
+    Ok(())
+}

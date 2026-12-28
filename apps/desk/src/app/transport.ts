@@ -30,6 +30,11 @@ export const transport = {
   applyConfig: (apply: unknown) => execute({ apply }),
   refresh: (refresh: string) => execute({ refresh }),
   check: () => execute("check"),
+  connectivityCheck: () => execute("connectivity_check"),
+  exportBundle: (passphrase?: string) =>
+    execute<string>({ export_bundle: { passphrase: passphrase || null } }),
+  importBundle: (bundle: string, passphrase?: string) =>
+    execute({ import_bundle: { bundle, passphrase: passphrase || null } }),
   nodes: () => execute<NodeInfo[]>("nodes"),
   pinNode: (id: string | null) => execute({ pin_node: id }),
   updateRules: () => execute("update_rules"),

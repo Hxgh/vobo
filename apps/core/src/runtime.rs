@@ -257,6 +257,10 @@ impl<E: EngineAdapter> VoboCore<E> {
         } else if !self.started {
             self.publish(self.active.clone()).await?;
         }
+        let _ = self.diagnostics.log(
+            "info",
+            &format!("Engine started ({} unit(s))", self.units.len()),
+        );
         Ok(())
     }
     pub async fn apply(&mut self, mut config: CoreConfig) -> Result<()> {
@@ -562,10 +566,18 @@ impl<E: EngineAdapter> VoboCore<E> {
                 remove_socket(&old.endpoint);
             }
         }
+        let old_mode = self.active.config.default_channel.mode.clone();
+        let next_mode = next.config.default_channel.mode.clone();
         let has_units = !units.is_empty();
         self.active = next;
         self.units = units;
         self.started = self.compiler.topology != Topology::SingleInstance || has_units;
+        if old_mode != next_mode {
+            let _ = self.diagnostics.log(
+                "info",
+                &format!("Default mode changed: {old_mode:?} -> {next_mode:?}"),
+            );
+        }
         if !has_units {
             self.checks.clear();
             self.status.default_channel = ChannelStatus::default();
@@ -576,6 +588,7 @@ impl<E: EngineAdapter> VoboCore<E> {
         Ok(())
     }
     pub fn stop(&mut self) -> Result<()> {
+        let was_started = self.started || !self.units.is_empty();
         self.generation = self.generation.wrapping_add(1);
         let mut result = self.guard.restore();
         if let Err(ref e) = result {
@@ -603,28 +616,34 @@ impl<E: EngineAdapter> VoboCore<E> {
         self.status.default_channel = ChannelStatus::default();
         self.status.residential_channels.clear();
         self.status.healthy_by_subscription.clear();
+        if was_started {
+            let _ = self.diagnostics.log("info", "Engine stopped");
+        }
         self.notify(vec![]);
         result
     }
+    fn local_default_proxy(&self) -> Result<Option<String>> {
+        let d = &self.active.config.default_channel;
+        if !self.started || !d.enabled || !self.units.iter().any(|u| u.id == "default") {
+            return Ok(None);
+        }
+        let mut url = url::Url::parse(&format!(
+            "http://{}",
+            std::net::SocketAddr::new(local_host(&d.listen_host).parse()?, d.port)
+        ))?;
+        if let Some(a) = &d.auth {
+            url.set_username(&a.username)
+                .map_err(|_| anyhow::anyhow!("username"))?;
+            url.set_password(Some(&a.password))
+                .map_err(|_| anyhow::anyhow!("password"))?;
+        }
+        Ok(Some(url.to_string()))
+    }
     fn healthy_proxy(&self) -> Result<Option<String>> {
-        let c = &self.active.config;
-        let d = &c.default_channel;
-        let proxy = if d.enabled && !self.status.default_channel.locked {
-            let mut url = url::Url::parse(&format!(
-                "http://{}",
-                std::net::SocketAddr::new(local_host(&d.listen_host).parse()?, d.port)
-            ))?;
-            if let Some(a) = &d.auth {
-                url.set_username(&a.username)
-                    .map_err(|_| anyhow::anyhow!("username"))?;
-                url.set_password(Some(&a.password))
-                    .map_err(|_| anyhow::anyhow!("password"))?;
-            }
-            Some(url.to_string())
-        } else {
-            None
-        };
-        Ok(proxy)
+        if self.status.default_channel.locked {
+            return Ok(None);
+        }
+        self.local_default_proxy()
     }
     fn refresh_proxy_first(&self, proxy: Option<&str>) -> bool {
         proxy.is_some() && self.active.config.policy.refresh_route == RefreshRoute::ProxyFirst
@@ -647,8 +666,21 @@ impl<E: EngineAdapter> VoboCore<E> {
                 return Err(e);
             }
         };
+        let sub_name = self
+            .active
+            .config
+            .subscriptions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| id.to_owned());
+        let node_count = entry.nodes.len();
         self.install_subscription(id, entry).await?;
         self.refresh_retries.remove(id);
+        let _ = self.diagnostics.log(
+            "info",
+            &format!("Refreshed subscription {sub_name}: {node_count} nodes"),
+        );
         Ok(())
     }
     fn due_subscription(&self, now: u64) -> Option<&SubscriptionSource> {
@@ -1128,7 +1160,55 @@ impl<E: EngineAdapter> VoboCore<E> {
             CoreCommand::Stop => self.stop()?,
             CoreCommand::Apply(c) => self.apply(*c).await?,
             CoreCommand::Refresh(id) => self.refresh(&id).await?,
-            CoreCommand::Check => self.force = true,
+            CoreCommand::Check => {
+                self.force = true;
+                let _ = self.diagnostics.log("info", "Triggered route recheck");
+            }
+            CoreCommand::ConnectivityCheck => {
+                let proxy = self.local_default_proxy()?;
+                let via = if proxy.is_some() { "proxy" } else { "direct" };
+                let results = prober::connectivity(proxy.as_deref()).await;
+                let summary = results
+                    .iter()
+                    .map(|r| {
+                        if r.ok {
+                            if let Some(detail) = &r.detail {
+                                format!("{}={} ({}ms)", r.id, detail, r.latency_ms.unwrap_or(0))
+                            } else {
+                                format!("{}={}ms", r.id, r.latency_ms.unwrap_or(0))
+                            }
+                        } else {
+                            format!("{}=err({})", r.id, r.error.as_deref().unwrap_or("fail"))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = self
+                    .diagnostics
+                    .log("info", &format!("Connectivity ({via}): {summary}"));
+                return Ok(CoreReply::Connectivity(results));
+            }
+            CoreCommand::ExportBundle { passphrase } => {
+                let bundle =
+                    crate::sync::export_bundle(&self.active.config, passphrase.as_deref())?;
+                let _ = self.diagnostics.log("info", "Exported configuration bundle");
+                return Ok(CoreReply::Bundle(bundle));
+            }
+            CoreCommand::ImportBundle { bundle, passphrase } => {
+                let mut imported = crate::sync::import_bundle(&bundle, passphrase.as_deref())?;
+                if self.compiler.topology == Topology::SingleInstance {
+                    imported.default_channel.take_system_proxy = false;
+                }
+                let subs = imported.subscriptions.len();
+                let exits = imported.exits.len();
+                let rules = imported.rules.len();
+                self.apply(imported).await?;
+                let _ = self.diagnostics.log(
+                    "info",
+                    &format!("Imported configuration bundle ({subs} subs, {exits} exits, {rules} rules)"),
+                );
+                return Ok(CoreReply::Config(Box::new(self.active.config.clone())));
+            }
             CoreCommand::Traffic => {
                 if self.started && !self.units.is_empty() {
                     let mut rates = tokio::task::JoinSet::new();
@@ -1137,18 +1217,34 @@ impl<E: EngineAdapter> VoboCore<E> {
                             continue;
                         }
                         let meter = Controller::from(u);
-                        rates.spawn(async move { meter.traffic().await });
+                        rates.spawn(async move {
+                            let sample = meter.traffic().await?;
+                            let totals = meter.traffic_totals().await.ok();
+                            Ok::<_, anyhow::Error>((sample, totals))
+                        });
                     }
                     if !rates.is_empty() {
                         let mut traffic = TrafficSnapshot {
                             timestamp: now(),
                             ..Default::default()
                         };
+                        let mut has_totals = false;
+                        let mut up_total = 0u64;
+                        let mut down_total = 0u64;
                         while let Some(result) = rates.join_next().await {
-                            if let Ok(Ok(t)) = result {
+                            if let Ok(Ok((t, totals))) = result {
                                 traffic.up = traffic.up.saturating_add(t.up);
                                 traffic.down = traffic.down.saturating_add(t.down);
+                                if let Some((ut, dt)) = totals {
+                                    has_totals = true;
+                                    up_total = up_total.saturating_add(ut);
+                                    down_total = down_total.saturating_add(dt);
+                                }
                             }
+                        }
+                        if has_totals {
+                            traffic.upload_total = Some(up_total);
+                            traffic.download_total = Some(down_total);
                         }
                         self.diagnostics.record(traffic);
                     }
@@ -1241,6 +1337,9 @@ impl<E: EngineAdapter> VoboCore<E> {
                 }
             }
             flow.chains = mapped;
+            // Retain only UI-visible target metadata to keep mobile IPC payloads compact.
+            flow.metadata
+                .retain(|k, _| k == "host" || k == "destinationIP");
         }
     }
     fn node_infos(&self) -> Vec<NodeInfo> {
@@ -1305,8 +1404,22 @@ impl<E: EngineAdapter> VoboCore<E> {
         if let Some(ref id) = node_id {
             ensure!(self.active.nodes.iter().any(|n| &n.id == id), "unknown node");
         }
+        let pin_label = node_id.as_deref().and_then(|id| {
+            self.active
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.name.clone())
+        });
         self.selector.pinned = node_id.clone();
         self.store.save(SELECTED, &self.selector)?;
+        if let Some(name) = pin_label {
+            let _ = self.diagnostics.log("info", &format!("Pinned node: {name}"));
+        } else {
+            let _ = self
+                .diagnostics
+                .log("info", "Resumed automatic node selection");
+        }
         if self.started && self.active.config.default_channel.enabled {
             let ctrl = self
                 .units
@@ -1365,6 +1478,7 @@ impl<E: EngineAdapter> VoboCore<E> {
         self.rule_retries = 0;
         self.next_rules =
             now().saturating_add(self.active.config.default_channel.rule_update_interval_secs);
+        let _ = self.diagnostics.log("info", "Built-in rule sets updated");
         self.events.send_replace(self.status.clone());
         Ok(())
     }

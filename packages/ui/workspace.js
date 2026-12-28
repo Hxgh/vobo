@@ -687,7 +687,7 @@ export async function createWorkspace({
     const subs = config.subscriptions ?? [];
     const single = subs.filter((s) => s.enabled).length === 1;
     const measured =
-      single && dLive.latency_ms != null
+      single && !coreStopped && regions.length > 0
         ? regions.reduce((n, r) => n + (r.count || 0), 0)
         : null;
     const row1 = createDefaultChannelCard({
@@ -930,6 +930,20 @@ export async function createWorkspace({
   }
 
   function accept(next) {
+    if (status && next?.state !== status?.state) {
+      if (next?.state === "running") {
+        events.unshift({
+          time: new Date().toLocaleTimeString(),
+          kind: "event_started",
+        });
+      } else if (next?.state === "stopped") {
+        events.unshift({
+          time: new Date().toLocaleTimeString(),
+          kind: "event_stopped",
+        });
+      }
+      events.splice(80);
+    }
     if (next?.diagnostic?.layer !== status?.diagnostic?.layer) {
       events.unshift({
         time: new Date().toLocaleTimeString(),

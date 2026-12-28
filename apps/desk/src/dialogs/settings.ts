@@ -17,6 +17,8 @@ import {
   createSwitchControl,
   openSettingsModal,
 } from "@ui/settings.js";
+import { copySyncBundle, openImportSyncModal } from "@ui/sync.js";
+import { transport } from "../app/transport";
 import { formatUpdateProgress, isActionableUpdateState, startUpdateLifecycle } from "../kit/panel";
 import { RELEASES_PAGE_URL, updateDialog, updateLabels } from "./update";
 import type { Preferences, Text, Update, WindowSizeSnapshot } from "../model/types";
@@ -1010,6 +1012,39 @@ export function settings(
                 undefined,
                 t("ui_scale_desc"),
               ),
+              createSettingsItem({
+                title: t("sync"),
+                sub: t("sync_desc"),
+                control: (() => {
+                  const copyBtn = button("button sm", t("sync_copy"), () => {
+                    generalError = "";
+                    void copySyncBundle({
+                      t,
+                      transport,
+                      triggerBtn: copyBtn,
+                      onError: (msg: string) => {
+                        generalError = msg;
+                        redraw();
+                      },
+                    });
+                  });
+                  const importBtn = button("button sm", t("sync_import"), () => {
+                    dialog.close();
+                    openImportSyncModal({
+                      t,
+                      transport,
+                      onImported: async (next: { subscriptions?: Array<{ id: string; enabled?: boolean }> }) => {
+                        for (const sub of next?.subscriptions ?? []) {
+                          if (sub.enabled !== false) {
+                            await actions.refresh(sub.id).catch(() => {});
+                          }
+                        }
+                      },
+                    });
+                  });
+                  return el("div", "sync-actions", copyBtn, importBtn);
+                })(),
+              }),
             ],
             note: generalError ? noteBanner(generalError, "is-bad") : null,
           },

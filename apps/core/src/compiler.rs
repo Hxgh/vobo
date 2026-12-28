@@ -43,6 +43,7 @@ struct Parts {
     rules: Vec<String>,
     probes: Vec<Probe>,
     access: Option<(Vec<String>, Option<Auth>)>,
+    use_proxy_dns: bool,
 }
 pub struct Compiler {
     seed: Uuid,
@@ -117,6 +118,9 @@ impl Compiler {
             rule_dir: None,
         }
     }
+    pub fn set_rule_dir(&mut self, dir: std::path::PathBuf) {
+        self.rule_dir = Some(dir);
+    }
     fn token(&self, key: &str) -> String {
         format!("{:x}", Sha256::digest(format!("{}{key}", self.seed)))
     }
@@ -146,6 +150,11 @@ impl Compiler {
         }
         let mut config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false,"listeners":p.listeners,"proxy-groups":p.groups,"proxies":p.nodes,"rules":p.rules,"find-process-mode":"off","geo-auto-update":false});
         config["skip-auth-prefixes"] = json!([]);
+        let has_rule_providers = id == "default" && p.rules.iter().any(|r| r.starts_with("RULE-SET,"));
+        if has_rule_providers {
+            config["rule-providers"] =
+                rules::providers(self.rule_dir.as_deref().context("missing rule directory")?)?;
+        }
         if self.topology == Topology::SingleInstance {
             // VpnService owns routes. Go injects its duplicate of the established fd.
             config["ipv6"] = json!(true);
@@ -154,10 +163,34 @@ impl Compiler {
                 "auto-route": false, "auto-detect-interface": false,
                 "dns-hijack": ["any:53"], "inet6-address": ["fd19:19::1/126"]
             });
-            config["dns"] = json!({
-                "enable": true, "ipv6": true, "enhanced-mode": "redir-host",
-                "nameserver": ["https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"]
+            // Split DNS avoids racing domestic DNS against overseas DoH (which causes
+            // poisoned A records and missing AAAA records for overseas domains).
+            let domestic_doh = json!([
+                "https://223.5.5.5/dns-query",
+                "https://doh.pub/dns-query"
+            ]);
+            let mut dns = json!({
+                "enable": true,
+                "ipv6": true,
+                "enhanced-mode": "redir-host",
+                "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+                "proxy-server-nameserver": domestic_doh,
+                "direct-nameserver": domestic_doh
             });
+            if p.use_proxy_dns {
+                dns["nameserver"] = json!([
+                    "https://1.1.1.1/dns-query#default",
+                    "https://dns.google/dns-query#default"
+                ]);
+                if has_rule_providers {
+                    dns["nameserver-policy"] = json!({
+                        "rule-set:geosite-private,geosite-cn": domestic_doh
+                    });
+                }
+            } else {
+                dns["nameserver"] = domestic_doh;
+            }
+            config["dns"] = dns;
             config["sniffer"] = json!({
                 "enable": true, "force-dns-mapping": true, "parse-pure-ip": true,
                 "override-destination": false,
@@ -173,10 +206,6 @@ impl Compiler {
             if let Some(a) = auth {
                 config["authentication"] = json!([format!("{}:{}", a.username, a.password)]);
             }
-        }
-        if id == "default" && p.rules.iter().any(|r| r.starts_with("RULE-SET,")) {
-            config["rule-providers"] =
-                rules::providers(self.rule_dir.as_deref().context("missing rule directory")?)?;
         }
         Ok(ChannelUnit {
             id: id.into(),
@@ -262,6 +291,7 @@ impl Compiler {
         );
         let mut main = Parts {
             rules: rules::table(c, single, d.enabled && self.rule_dir.is_some())?,
+            use_proxy_dns: d.enabled && d.mode != Mode::Direct,
             ..Default::default()
         };
         let mut units = vec![];

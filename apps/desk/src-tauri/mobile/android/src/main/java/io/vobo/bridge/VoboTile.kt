@@ -77,14 +77,10 @@ class VoboTile : TileService() {
         val dir = noBackupFilesDir.resolve("core")
         checker.execute {
             val key = readExistingDataKey(dir)
-            val canResume = if (key != null) {
-                try {
-                    nativeCanResume(dir.absolutePath, key)
-                } finally {
-                    key.fill(0)
-                }
-            } else {
-                false
+            val canResume = try {
+                nativeCanResume(dir.absolutePath, key ?: ByteArray(0))
+            } finally {
+                key?.fill(0)
             }
             main.post {
                 if (!canResume) {

@@ -10,6 +10,7 @@ pub mod runtime;
 pub mod selector;
 pub mod store;
 pub mod subscription;
+pub mod sync;
 pub mod sysproxy;
 pub use runtime::VoboCore;
 pub use vobo_proto as proto;

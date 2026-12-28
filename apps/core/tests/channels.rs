@@ -629,3 +629,70 @@ async fn verify_falls_back_to_sibling_chain_on_transport_error() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn android_split_dns_avoids_domestic_overseas_race() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for name in [
+        "geosite-private.mrs",
+        "geosite-cn.mrs",
+        "geosite-geolocation-!cn.mrs",
+        "geoip-private.mrs",
+        "geoip-cn.mrs",
+    ] {
+        std::fs::write(tmp.path().join(name), b"placeholder")?;
+    }
+    let (mut c, n, s) = fixture();
+    let mut comp = Compiler::new(tmp.path(), Topology::SingleInstance);
+    comp.set_rule_dir(tmp.path().to_path_buf());
+
+    // Smart mode with built-in MRS: overseas via #default, domestic/private via domestic DoH.
+    c.default_channel.enabled = true;
+    c.default_channel.mode = Mode::Smart;
+    let smart: Value = serde_yaml_ng::from_str(&comp.compile(&c, &n, &s)?[0].yaml)?;
+    assert_eq!(
+        smart["dns"]["nameserver"],
+        serde_json::json!([
+            "https://1.1.1.1/dns-query#default",
+            "https://dns.google/dns-query#default"
+        ])
+    );
+    assert!(
+        smart["dns"]["nameserver-policy"]["rule-set:geosite-private,geosite-cn"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(smart["dns"]["proxy-server-nameserver"].is_array());
+    assert!(smart["dns"]["default-nameserver"].is_array());
+
+    // Global mode: all DNS via #default, no dangling rule-set reference.
+    c.default_channel.mode = Mode::Global;
+    let global: Value = serde_yaml_ng::from_str(&comp.compile(&c, &n, &s)?[0].yaml)?;
+    assert_eq!(
+        global["dns"]["nameserver"],
+        serde_json::json!([
+            "https://1.1.1.1/dns-query#default",
+            "https://dns.google/dns-query#default"
+        ])
+    );
+    assert!(global["dns"].get("nameserver-policy").is_none());
+
+    // Direct mode: domestic DoH directly, never via #default.
+    c.default_channel.mode = Mode::Direct;
+    let direct: Value = serde_yaml_ng::from_str(&comp.compile(&c, &n, &s)?[0].yaml)?;
+    assert!(
+        !direct["dns"]["nameserver"]
+            .to_string()
+            .contains("#default")
+    );
+
+    // Residential-only (default disabled): never reference #default.
+    c.default_channel.enabled = false;
+    c.default_channel.mode = Mode::Smart;
+    let res_only: Value = serde_yaml_ng::from_str(&comp.compile(&c, &n, &s)?[0].yaml)?;
+    assert!(
+        !res_only["dns"]["nameserver"]
+            .to_string()
+            .contains("#default")
+    );
+    Ok(())
+}

@@ -126,6 +126,12 @@ impl Controller {
         }
         Ok(serde_json::from_value(v["connections"].clone())?)
     }
+    pub async fn traffic_totals(&self) -> Result<(u64, u64)> {
+        let v = self.request("GET", "/connections", Value::Null).await?;
+        let up = v["uploadTotal"].as_u64().unwrap_or(0);
+        let down = v["downloadTotal"].as_u64().unwrap_or(0);
+        Ok((up, down))
+    }
     pub async fn close(&self, id: &str) -> Result<()> {
         self.request(
             "DELETE",

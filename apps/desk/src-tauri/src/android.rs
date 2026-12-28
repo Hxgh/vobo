@@ -261,12 +261,22 @@ static HOST: Mutex<Option<Host>> = Mutex::new(None);
 impl Host {
     fn open(env: &mut JNIEnv, object: JObject, path: JString, key: JByteArray) -> Result<Self> {
         let path: String = env.get_string(&path)?.into();
-        let key = env
-            .convert_byte_array(key)?
-            .try_into()
-            .ok()
-            .context("Invalid key")?;
-        let store = Store::encrypted(&path, key)?;
+        let raw_key = env.convert_byte_array(key)?;
+        let legacy_key: Option<[u8; 32]> = if raw_key.is_empty() {
+            None
+        } else {
+            Some(raw_key.try_into().ok().context("Invalid key")?)
+        };
+        let store = if Store::has_legacy_files(std::path::Path::new(&path)) {
+            let store = Store::plain_with_legacy(&path, legacy_key)?;
+            store.migrate_all_legacy()?;
+            store
+        } else {
+            Store::new(&path)?
+        };
+        if !Store::has_legacy_files(std::path::Path::new(&path)) {
+            let _ = std::fs::remove_file(std::path::Path::new(&path).join("wrapped"));
+        }
         let api = Api::load()?;
         let home = CString::new(path.as_str())?;
         api.check(unsafe { (api.home)(home.as_ptr()) })?;
@@ -363,6 +373,7 @@ impl Host {
                 return Ok(json!({"status":core.display_status()}));
             }
             let is_apply = matches!(&command, CoreCommand::Apply(_));
+            let is_import = matches!(&command, CoreCommand::ImportBundle { .. });
             if let CoreCommand::Apply(c) = &mut command {
                 c.default_channel.take_system_proxy = false;
             }
@@ -393,6 +404,12 @@ impl Host {
                 }
                 resume = true;
             }
+            if is_import && !matches!(reply, CoreReply::Error(_)) {
+                let running = core.engine_mut().running;
+                let projected = project_config(core.config(), running);
+                service()?.send(json!({"config": projected.clone()}))?;
+                return Ok(json!({"config": projected}));
+            }
             if resume || (is_apply && !start_if_stopped && !matches!(reply, CoreReply::Error(_))) {
                 let running = core.engine_mut().running;
                 service()?.send(json!({"config": project_config(core.config(), running)}))?;
@@ -411,12 +428,13 @@ extern "system" fn Java_io_vobo_bridge_VoboTile_nativeCanResume(
 ) -> jboolean {
     let ok = (|| -> Result<bool> {
         let path: String = env.get_string(&path)?.into();
-        let key: [u8; 32] = env
-            .convert_byte_array(key)?
-            .try_into()
-            .ok()
-            .context("Invalid key")?;
-        let store = Store::encrypted(&path, key)?;
+        let raw_key = env.convert_byte_array(key)?;
+        let legacy_key: Option<[u8; 32]> = if raw_key.is_empty() {
+            None
+        } else {
+            Some(raw_key.try_into().ok().context("Invalid key")?)
+        };
+        let store = Store::plain_with_legacy(&path, legacy_key)?;
         Ok(VoboCore::<AndroidEngine>::can_resume(&store))
     })()
     .unwrap_or(false);

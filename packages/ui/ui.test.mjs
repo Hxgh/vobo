@@ -30,6 +30,7 @@ import {
   ruleTargetKind,
 } from "./rule-views.js";
 import { parseSubscriptionQr } from "./qr.js";
+import { parseSyncPreview } from "./sync.js";
 import { listenerAuth } from "./editors.js";
 import { VOBO_DEFAULTS, parseThresholds, proxyUrl, routeSteps } from "./workspace.js";
 import { DURATION_PRESETS, decomposeDuration, formatDuration, uid } from "./forms.js";
@@ -483,4 +484,28 @@ test("duration helpers, presets and VOBO_DEFAULTS stay consistent", () => {
   assert.equal(VOBO_DEFAULTS.degrade_confirm_count, 2);
   assert.equal(VOBO_DEFAULTS.min_dwell_secs, 300);
   assert.equal(VOBO_DEFAULTS.circuit_breaker_base_secs, 120);
+});
+
+test("parseSyncPreview recognizes plain share code, raw JSON, encrypted bundle and rejects junk", () => {
+  const sample = {
+    subscriptions: [{ id: "s1", name: "主力订阅", url: "https://example.com/sub" }],
+    residential_channels: [{ id: "r1", name: "家宽一" }],
+    rules: [{ id: "u1", pattern: "example.com" }],
+  };
+  const b64 = Buffer.from(JSON.stringify(sample), "utf8").toString("base64url");
+  const plain = parseSyncPreview(`  vobo://sync/v1/${b64}\n`);
+  assert.equal(plain.kind, "plain");
+  assert.equal(plain.subs, 1);
+  assert.deepEqual(plain.subNames, ["主力订阅"]);
+  assert.equal(plain.res, 1);
+  assert.equal(plain.rules, 1);
+
+  const fromJson = parseSyncPreview(JSON.stringify(sample));
+  assert.equal(fromJson.kind, "plain");
+  assert.equal(fromJson.subs, 1);
+
+  assert.equal(parseSyncPreview("vobo-sync:v1:" + "A".repeat(48)).kind, "encrypted");
+  assert.equal(parseSyncPreview("").kind, "empty");
+  assert.equal(parseSyncPreview("not-a-sync-code").kind, "invalid");
+  assert.equal(parseSyncPreview('{"hello":"world"}').kind, "invalid");
 });

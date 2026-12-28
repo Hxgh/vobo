@@ -12,23 +12,82 @@ use std::{
     sync::LazyLock,
 };
 const HEADER: &[u8] = b"VOBO\x01";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Plain,
+    Encrypted,
+}
 #[derive(Clone)]
-pub struct Store(pub PathBuf, Option<XChaCha20Poly1305>);
+pub struct Store(pub PathBuf, Option<XChaCha20Poly1305>, WriteMode);
 pub const CONFIG: &str = "config.json";
 pub const CACHE: &str = "subscriptions.json";
 pub const SELECTED: &str = "selected.json";
 pub const LKG: &str = "lkg.json";
 pub const SYSTEM: &str = "system.json";
+pub const PREFERENCES: &str = "preferences.json";
+const KNOWN_FILES: &[&str] = &[CONFIG, CACHE, SELECTED, LKG, SYSTEM, PREFERENCES];
 impl Store {
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let root = path.into();
         fs::create_dir_all(&root)?;
-        Ok(Self(root, None))
+        Ok(Self(root, None, WriteMode::Plain))
+    }
+    /// Opens a plain `0600` JSON store that can transparently read and migrate
+    /// any existing legacy `VOBO\x01` encrypted files on first access.
+    pub fn plain_with_legacy(path: impl Into<PathBuf>, legacy_key: Option<[u8; 32]>) -> Result<Self> {
+        let mut store = Self::new(path)?;
+        store.1 = legacy_key.map(|key| XChaCha20Poly1305::new(&key.into()));
+        store.2 = WriteMode::Plain;
+        Ok(store)
     }
     pub fn encrypted(path: impl Into<PathBuf>, key: [u8; 32]) -> Result<Self> {
         let mut store = Self::new(path)?;
         store.1 = Some(XChaCha20Poly1305::new(&key.into()));
+        store.2 = WriteMode::Encrypted;
         Ok(store)
+    }
+    /// Returns true if any known store file in `dir` still uses the legacy `VOBO\x01` header.
+    pub fn has_legacy_files(dir: &Path) -> bool {
+        KNOWN_FILES.iter().any(|name| {
+            fs::read(dir.join(name))
+                .ok()
+                .is_some_and(|b| b.starts_with(HEADER))
+        })
+    }
+    /// Eagerly migrates all legacy `VOBO\x01` files in this directory to plain `0600` JSON.
+    pub fn migrate_all_legacy(&self) -> Result<usize> {
+        if self.2 != WriteMode::Plain {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for name in KNOWN_FILES {
+            let path = self.0.join(name);
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Some(data) = bytes.strip_prefix(HEADER) else {
+                continue;
+            };
+            let cipher = self
+                .1
+                .as_ref()
+                .context("legacy encrypted store requires a key")?;
+            let (nonce, msg) = data.split_at_checked(24).context("truncated store")?;
+            let plain = cipher
+                .decrypt(
+                    XNonce::from_slice(nonce),
+                    Payload {
+                        msg,
+                        aad: name.as_bytes(),
+                    },
+                )
+                .map_err(|_| anyhow!("store authentication failed"))?;
+            // Confirm valid JSON before rewriting in plain 0600 format.
+            let _: serde_json::Value = serde_json::from_slice(&plain)?;
+            atomic(&path, &plain)?;
+            count += 1;
+        }
+        Ok(count)
     }
     pub fn load<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
         self.load_inner(key, true)
@@ -40,7 +99,10 @@ impl Store {
         match fs::read(self.0.join(key)) {
             Ok(b) => {
                 if let Some(data) = b.strip_prefix(HEADER) {
-                    let cipher = self.1.as_ref().context("encrypted store requires a key")?;
+                    let cipher = self
+                        .1
+                        .as_ref()
+                        .context("encrypted store requires a key")?;
                     let (nonce, msg) = data.split_at_checked(24).context("truncated store")?;
                     let plain = cipher
                         .decrypt(
@@ -51,10 +113,14 @@ impl Store {
                             },
                         )
                         .map_err(|_| anyhow!("store authentication failed"))?;
-                    return Ok(serde_json::from_slice(&plain)?);
+                    let value = serde_json::from_slice(&plain)?;
+                    if migrate && self.2 == WriteMode::Plain {
+                        atomic(&self.0.join(key), &plain)?;
+                    }
+                    return Ok(value);
                 }
                 let value = serde_json::from_slice(&b)?;
-                if migrate && self.1.is_some() {
+                if migrate && self.2 == WriteMode::Encrypted && self.1.is_some() {
                     self.write(key, &b)?;
                 }
                 Ok(value)
@@ -68,6 +134,9 @@ impl Store {
     }
     fn write(&self, key: &str, msg: &[u8]) -> Result<()> {
         let path = self.0.join(key);
+        if self.2 == WriteMode::Plain {
+            return atomic(&path, msg);
+        }
         let Some(cipher) = &self.1 else {
             return atomic(&path, msg);
         };

@@ -410,6 +410,24 @@ pub struct TrafficSnapshot {
     pub timestamp: u64,
     pub up: u64,
     pub down: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_total: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProbeTargetResult {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -438,6 +456,16 @@ pub enum CoreCommand {
     Apply(Box<CoreConfig>),
     Refresh(String),
     Check,
+    ConnectivityCheck,
+    ExportBundle {
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    ImportBundle {
+        bundle: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
     Flows,
     CloseFlow(String),
     Traffic,
@@ -454,6 +482,8 @@ pub enum CoreReply {
     Config(Box<CoreConfig>),
     Flows(Vec<FlowEntry>),
     Traffic(Vec<TrafficSnapshot>),
+    Connectivity(Vec<ProbeTargetResult>),
+    Bundle(String),
     Logs(Vec<LogEntry>),
     Nodes(Vec<NodeInfo>),
     Error(String),

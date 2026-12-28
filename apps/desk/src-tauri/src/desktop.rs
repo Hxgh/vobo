@@ -167,7 +167,14 @@ fn setup(
     instance: lifecycle::SingleInstance,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = app.path().app_data_dir()?;
-    let store = Store::encrypted(&dir, crate::vault::key(&app.config().identifier)?)?;
+    let store = if Store::has_legacy_files(&dir) {
+        let legacy_key = crate::vault::read_existing_key(&app.config().identifier)?;
+        let store = Store::plain_with_legacy(&dir, legacy_key)?;
+        store.migrate_all_legacy()?;
+        store
+    } else {
+        Store::new(&dir)?
+    };
     let mut prefs: Preferences = store.load("preferences.json")?;
     let current_exe = std::env::current_exe().ok();
     if current_exe

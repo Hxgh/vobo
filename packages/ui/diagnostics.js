@@ -3,6 +3,7 @@ import { modal } from "./forms.js";
 import { icon } from "./icons.js";
 import {
   createDiagnosticLayers,
+  createConnectivityStrip,
   createTrafficChart,
   createConnectionTable,
   createDiagnosticTimeline,
@@ -16,11 +17,14 @@ export function diagnostics(t, transport, events, run, getStatus) {
   let query = "";
   let rawFlows = [];
   let rawLogs = [];
+  let probeResults = null;
+  let probing = false;
   let closed = false;
   let last = -1;
   let timer;
 
   const layersHost = el("div", "diag-section");
+  const probeHost = el("div", "diag-section");
   const chart = createTrafficChart({ t });
 
   const seg = el("div", "segmented diag-tabs");
@@ -67,9 +71,39 @@ export function diagnostics(t, transport, events, run, getStatus) {
 
   m.body.append(
     layersHost,
+    probeHost,
     el("div", "diag-section", el("div", "diag-heading", el("span", "", t("traffic"))), chart.el),
     el("div", "diag-section diag-section-grow", toolbar, tabBody),
   );
+
+  function renderProbe() {
+    if (typeof transport.connectivityCheck !== "function") {
+      probeHost.hidden = true;
+      return;
+    }
+    probeHost.hidden = false;
+    probeHost.replaceChildren(
+      createConnectivityStrip({
+        t,
+        results: probeResults,
+        busy: probing,
+        onRun: () => {
+          if (probing) return;
+          probing = true;
+          renderProbe();
+          void run(async () => {
+            try {
+              const res = await transport.connectivityCheck();
+              if (!closed) probeResults = Array.isArray(res) ? res : [];
+            } finally {
+              probing = false;
+              if (!closed && m.dialog.open) renderProbe();
+            }
+          }, m.error);
+        },
+      }),
+    );
+  }
 
   function renderLayers() {
     const snap = getStatus?.();
@@ -81,6 +115,8 @@ export function diagnostics(t, transport, events, run, getStatus) {
         t,
         diagnostic: snap?.diagnostic ?? null,
         failedLayers,
+        state: snap?.state ?? "running",
+        hasResidential: (snap?.residential_channels?.length ?? 0) > 0,
       }),
     );
   }
@@ -181,6 +217,7 @@ export function diagnostics(t, transport, events, run, getStatus) {
   });
   syncControls();
   renderLayers();
+  renderProbe();
   renderActiveTab();
   m.show();
   void sample();

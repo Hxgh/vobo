@@ -119,3 +119,136 @@ pub(crate) async fn evaluate(
         Ok((status, Some(issue), None))
     }
 }
+
+fn classify_probe_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return "timeout".into();
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("dns") || msg.contains("resolve") || msg.contains("lookup") {
+        return "dns".into();
+    }
+    if msg.contains("tls") || msg.contains("ssl") || msg.contains("certificate") || msg.contains("handshake") {
+        return "tls".into();
+    }
+    if err.is_connect() {
+        return "connect".into();
+    }
+    "failed".into()
+}
+
+async fn probe_one(
+    id: &str,
+    url: &str,
+    proxy_url: Option<&str>,
+    read_ip: bool,
+) -> ProbeTargetResult {
+    let mut builder = crate::client()
+        .timeout(std::time::Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = proxy_url {
+        match reqwest::Proxy::all(proxy) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(_) => {
+                return ProbeTargetResult {
+                    id: id.into(),
+                    ok: false,
+                    error: Some("proxy".into()),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+    let Ok(client) = builder.build() else {
+        return ProbeTargetResult {
+            id: id.into(),
+            ok: false,
+            error: Some("client".into()),
+            ..Default::default()
+        };
+    };
+    let start = Instant::now();
+    let req = if !read_ip && id == "domestic" {
+        client.head(url)
+    } else {
+        client.get(url)
+    };
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let code = status.as_u16();
+            let ms = start.elapsed().as_millis().max(1) as u32;
+            if read_ip {
+                if !status.is_success() {
+                    return ProbeTargetResult {
+                        id: id.into(),
+                        ok: false,
+                        latency_ms: Some(ms),
+                        status_code: Some(code),
+                        error: Some(format!("HTTP {code}")),
+                        ..Default::default()
+                    };
+                }
+                match resp.text().await {
+                    Ok(body) => {
+                        let ip = body.trim();
+                        if ip.parse::<IpAddr>().is_ok() {
+                            ProbeTargetResult {
+                                id: id.into(),
+                                ok: true,
+                                latency_ms: Some(ms),
+                                status_code: Some(code),
+                                detail: Some(ip.to_owned()),
+                                error: None,
+                            }
+                        } else {
+                            ProbeTargetResult {
+                                id: id.into(),
+                                ok: false,
+                                latency_ms: Some(ms),
+                                status_code: Some(code),
+                                error: Some("invalid ip".into()),
+                                ..Default::default()
+                            }
+                        }
+                    }
+                    Err(e) => ProbeTargetResult {
+                        id: id.into(),
+                        ok: false,
+                        latency_ms: Some(ms),
+                        status_code: Some(code),
+                        error: Some(classify_probe_error(&e)),
+                        ..Default::default()
+                    },
+                }
+            } else {
+                let ok = status.is_success() || status.is_redirection();
+                ProbeTargetResult {
+                    id: id.into(),
+                    ok,
+                    latency_ms: Some(ms),
+                    status_code: Some(code),
+                    detail: None,
+                    error: (!ok).then(|| format!("HTTP {code}")),
+                }
+            }
+        }
+        Err(e) => ProbeTargetResult {
+            id: id.into(),
+            ok: false,
+            error: Some(classify_probe_error(&e)),
+            ..Default::default()
+        },
+    }
+}
+
+/// On-demand lightweight connectivity check across overseas, domestic, and exit-IP targets.
+pub async fn connectivity(proxy_url: Option<&str>) -> Vec<ProbeTargetResult> {
+    let (google, github, domestic, exit_ip) = tokio::join!(
+        probe_one("google", "https://www.google.com/generate_204", proxy_url, false),
+        probe_one("github", "https://github.com/robots.txt", proxy_url, false),
+        probe_one("domestic", "https://www.baidu.com", proxy_url, false),
+        probe_one("exit_ip", "https://api.ipify.org", proxy_url, true),
+    );
+    vec![google, github, domestic, exit_ip]
+}

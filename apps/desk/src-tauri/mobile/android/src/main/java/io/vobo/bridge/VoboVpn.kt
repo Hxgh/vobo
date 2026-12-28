@@ -201,8 +201,8 @@ class VoboVpn : VpnService() {
                     check(tmp.renameTo(file))
                 }
             }
-            val key = dataKey(dir)
-            try { initialized = nativeInit(dir.absolutePath, key) } finally { key.fill(0) }
+            val key = readExistingDataKey(dir)
+            try { initialized = nativeInit(dir.absolutePath, key ?: ByteArray(0)) } finally { key?.fill(0) }
             check(initialized)
         }
         nativeRequest(body)
