@@ -7,7 +7,7 @@ if [[ -z "${JAVA_HOME:-}" && -x /usr/libexec/java_home ]]; then
   export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
 fi
 export NDK_HOME="${NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
-export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process"
+export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.daemon=false -Dorg.gradle.caching=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process"
 is_debug=false
 build_args=(--target aarch64)
 while (($#)); do
@@ -28,6 +28,24 @@ icon_tmp="$(mktemp -d)"
 trap 'rm -rf "$icon_tmp"' EXIT
 pnpm exec tauri icon native/mark.svg --output "$icon_tmp"
 cp -R "$icon_tmp/android/." "$app/res/"
+# Drop template adaptive-icon files from `tauri android init` (drawable-v24 shadows drawable/).
+stale_icon=false
+for f in "$app/res/drawable-v24/ic_launcher_foreground.xml" "$app/res/drawable/ic_launcher_background.xml"; do
+  if [[ -e "$f" ]]; then
+    rm -f "$f"
+    stale_icon=true
+  fi
+done
+rmdir "$app/res/drawable-v24" 2>/dev/null || true
+if $stale_icon || grep -rqsE --include='compile-file-map.properties' 'drawable-v24/ic_launcher_foreground\.xml|drawable/ic_launcher_background\.xml' src-tauri/gen/android/app/build/intermediates/incremental 2>/dev/null; then
+  rm -rf \
+    src-tauri/gen/android/app/build/intermediates/merged_res \
+    src-tauri/gen/android/app/build/intermediates/merged-not-compiled-resources \
+    src-tauri/gen/android/app/build/intermediates/packaged_res \
+    src-tauri/gen/android/app/build/intermediates/incremental \
+    src-tauri/gen/android/app/build/intermediates/compiled_local_resources \
+    src-tauri/gen/android/.gradle/configuration-cache
+fi
 cp -R native/android-icon/. "$app/res/"
 # Reuse the desktop baseline only after checking the same pinned manifest.
 rules="$root/scripts/fetch-rules.sh"

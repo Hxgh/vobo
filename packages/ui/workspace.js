@@ -5,7 +5,6 @@ import {
   channelLockMeta,
   createDefaultChannelCard,
   createResidentialList,
-  createSingleVpnOverview,
 } from "./channel-views.js";
 import { createNodesView } from "./node-views.js";
 import { createRulesView, openRuleEditor } from "./rule-views.js";
@@ -792,41 +791,60 @@ export async function createWorkspace({
       onEditPolicy: hasSettings ? undefined : network,
     };
 
-    if (isSingleVpn) {
-      return createSingleVpnOverview({
-        t,
-        defaultChannel: channel,
-        residentialChannels: resChannels,
-        vpn: status?.vpn ?? null,
-        coreStopped,
-        regions,
-        subscription: subProps,
-        onToggleCore: () => void toggleCore(),
-        onSelectExit: (target) => void connectExit(target),
-        onMode: (mode) => changeDefault({ mode }),
-        onRegions: (selected_regions) => changeDefault({ selected_regions }),
-        onUnpin: typeof transport.pinNode === "function" ? () => void pinNode(null) : undefined,
-        onVerify: () => void recheck(),
-        onApprove: (ch) => {
-          const raw = config.residential_channels.find((c) => c.id === ch.id);
-          if (raw) void run(() => residential(ctx(), raw));
-        },
-        onAddChannel: () => run(() => residential(ctx())),
-        menu: (ch) => menu(config.residential_channels.find((c) => c.id === ch.id)),
-      });
-    }
+    const vpnTarget = status?.vpn?.target ?? { kind: "default" };
+    const vpnPhase = coreStopped ? "disconnected" : (status?.vpn?.phase ?? "disconnected");
+    const vpnRunning = isSingleVpn && !coreStopped && vpnPhase !== "disconnected";
+    const activeRes =
+      vpnRunning && vpnTarget.kind === "residential"
+        ? resChannels.find((ch) => ch.id === vpnTarget.id) ?? null
+        : null;
+    const relayRole = !activeRes
+      ? null
+      : activeRes.transit === "direct"
+        ? "direct"
+        : "relay";
+    const defaultEnabled = isSingleVpn ? vpnRunning && !activeRes : Boolean(d.enabled);
+    const isSwitching = isSingleVpn && vpnPhase === "switching";
+    const defaultCardChannel = isSingleVpn
+      ? {
+          ...channel,
+          enabled: defaultEnabled,
+          running: defaultEnabled,
+          locked: defaultEnabled && Boolean(dLive.locked),
+          pending: isSwitching || Boolean(dLive.pending),
+          selected_regions:
+            activeRes && activeRes.transit && typeof activeRes.transit === "object"
+              ? activeRes.transit.selected_subscriptions?.regions ?? []
+              : d.selected_regions ?? [],
+        }
+      : { ...channel, locked: !coreStopped && Boolean(d.enabled && dLive.locked) };
+    const regionReadOnly = Boolean(
+      activeRes && activeRes.transit && typeof activeRes.transit === "object",
+    );
+    const stopVpn = () =>
+      typeof transport.stop === "function"
+        ? run(async () => {
+            await transport.stop();
+            status = await transport.getStatus();
+            render();
+          })
+        : toggleCore();
 
     const row1 = createDefaultChannelCard({
       t,
-      channel: { ...channel, locked: !coreStopped && Boolean(d.enabled && dLive.locked) },
+      channel: defaultCardChannel,
       coreStopped,
       regions,
       systemProxy,
       systemProxyActive: Boolean(status?.system_proxy?.active),
+      singleVpn: isSingleVpn,
+      relayRole,
       subscription: subProps,
-      onToggle: power,
+      onToggle: isSingleVpn
+        ? () => void (defaultEnabled ? stopVpn() : connectExit({ kind: "default" }))
+        : power,
       onMode: (mode) => changeDefault({ mode }),
-      onRegions: (selected_regions) => changeDefault({ selected_regions }),
+      onRegions: regionReadOnly ? undefined : (selected_regions) => changeDefault({ selected_regions }),
       onSystemProxy: (take_system_proxy) => changeDefault({ take_system_proxy }),
       onUnpin: typeof transport.pinNode === "function" ? () => void pinNode(null) : undefined,
       onNotify: notify,
@@ -846,8 +864,11 @@ export async function createWorkspace({
       t,
       channels: resChannels,
       coreStopped,
-      onToggle: (id, next) =>
-        run(() => commit((c) => (c.residential_channels.find((row) => row.id === id).enabled = next))),
+      singleVpn: isSingleVpn,
+      onToggle: isSingleVpn
+        ? (id, next) => void (next ? connectExit({ kind: "residential", id }) : stopVpn())
+        : (id, next) =>
+            run(() => commit((c) => (c.residential_channels.find((row) => row.id === id).enabled = next))),
       onNotify: notify,
       onVerify: () => void recheck(),
       onApprove: (ch) => {
@@ -875,35 +896,50 @@ export async function createWorkspace({
 
     const first = !subs.length && !cfgRes.length;
     const coreStopped = status.state === "stopped";
-    const lockedLive = coreStopped ? [] : liveRes.filter((ch) => ch.locked);
+    const vpnTarget = status?.vpn?.target ?? { kind: "default" };
+    const vpnPhase = coreStopped ? "disconnected" : (status?.vpn?.phase ?? "disconnected");
+    const vpnRunning = isSingleVpn && !coreStopped && vpnPhase !== "disconnected";
+    const activeResId = vpnRunning && vpnTarget.kind === "residential" ? vpnTarget.id : null;
+    const isSwitching = isSingleVpn && vpnPhase === "switching";
+    const dEnabled = isSingleVpn ? vpnRunning && !activeResId : Boolean(d.enabled);
+    const lockedLive = coreStopped
+      ? []
+      : liveRes.filter((ch) => ch.locked && (!isSingleVpn || ch.id === activeResId));
     const resChannels = cfgRes.map((c) => {
       const live = liveRes.find((s) => s.id === c.id);
       const exitDef = (config.exits ?? []).find((e) => e.id === c.exit_id);
       const ruleCount = rulesList.filter((r) => r.enabled && r.target?.residential === c.id).length;
+      const isActiveRes = isSingleVpn && activeResId === c.id;
       const ch = {
         ...c,
         ...live,
         expected_ip: exitDef?.expected_ip ?? null,
         ruleCount,
-        running: !coreStopped && Boolean(live?.running),
-        locked: !coreStopped && Boolean(live?.locked),
+        pending: isSwitching || Boolean(live?.pending),
+        enabled: isSingleVpn ? isActiveRes : Boolean(c.enabled),
+        running: isSingleVpn
+          ? isActiveRes && Boolean(live?.running)
+          : !coreStopped && Boolean(live?.running),
+        locked: isSingleVpn
+          ? isActiveRes && Boolean(live?.locked)
+          : !coreStopped && Boolean(c.enabled && live?.locked),
       };
-      if (!isSingleVpn) ch.locked = !coreStopped && Boolean(c.enabled && live?.locked);
       ch.steps = routeSteps(t, ch, lockedLive.length === 1 ? status.diagnostic : null);
       return ch;
     });
     const failedEnabledCount = resChannels.filter((c) => {
+      if (!c.enabled) return false;
       const m = channelLockMeta(t, c);
       return Boolean(m && m.kind !== "verifying");
     }).length;
-    const dFailed = Boolean(d.enabled && dLive.locked && dLive.locked_reason);
+    const dFailed = Boolean(dEnabled && dLive.locked && dLive.locked_reason);
     const hasIssue = !coreStopped && Boolean(status.diagnostic || dFailed || failedEnabledCount > 0);
     const anyFailed = status.state === "degraded" || dFailed || failedEnabledCount > 0;
     const anyVerifying =
-      (d.enabled && dLive.running && dLive.locked && !dLive.locked_reason) ||
+      (dEnabled && dLive.running && dLive.locked && !dLive.locked_reason) ||
       resChannels.some((c) => c.enabled && c.running && c.locked && !c.locked_reason);
     const anyActive =
-      (d.enabled && dLive.running && !dLive.locked) ||
+      (dEnabled && dLive.running && !dLive.locked) ||
       resChannels.some((c) => c.enabled && c.running && !c.locked);
     const visualState = coreStopped
       ? "idle"

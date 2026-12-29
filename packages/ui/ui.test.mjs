@@ -9,7 +9,6 @@ import {
   createDefaultChannelCard,
   createRegionChips,
   createResidentialList,
-  createSingleVpnOverview,
 } from "./channel-views.js";
 import {
   createConnectionTable,
@@ -511,30 +510,83 @@ test("parseSyncPreview recognizes plain share code, raw JSON, encrypted bundle a
   assert.equal(parseSyncPreview('{"hello":"world"}').kind, "invalid");
 });
 
-test("single_vpn overview renders radio exit switcher without local ports and desktop shows scope badges", ctx => {
+test("unified overview hides local ports in single_vpn mode and shows scope badges on both platforms", ctx => {
   mockDocument(ctx);
   const t = k => k;
-  const selected = [];
-  const view = createSingleVpnOverview({
+  const toggled = [];
+
+  const defaultActiveCard = createDefaultChannelCard({
     t,
-    defaultChannel: { id: "default", mode: "smart", port: 7890, enabled: true, running: false },
-    residentialChannels: [
-      { id: "r1", name: "US Home", port: 7898, transit: "follow_default", expected_ip: "203.0.113.1", exit_ip: "203.0.113.1", running: true, locked: false, latency_ms: 88, current_node: "HK-01" },
-    ],
-    vpn: { target: { kind: "residential", id: "r1" }, phase: "connected", locked_reason: null },
-    coreStopped: false,
-    regions: [{ code: "HK", name: "Hong Kong", count: 5, best_latency_ms: 60 }],
-    onSelectExit: target => selected.push(target),
+    channel: { id: "default", mode: "smart", port: 7890, enabled: true, running: true, current_node: "SG-01", latency_ms: 42 },
+    singleVpn: true,
+    regions: [{ code: "SG", name: "Singapore", count: 5, best_latency_ms: 42 }],
+    onToggle: () => toggled.push("default"),
   });
-  const text = JSON.stringify(view);
-  assert.ok(!text.includes(":7890"), "mobile single_vpn must not render local default port");
-  assert.ok(!text.includes(":7898"), "mobile single_vpn must not render local residential port");
-  const radios = view.find("button").filter(b => b.attrs.role === "radio");
-  assert.equal(radios.length, 2);
-  assert.equal(radios[0].attrs["aria-checked"], "false");
-  assert.equal(radios[1].attrs["aria-checked"], "true");
-  radios[0].click();
-  assert.deepEqual(selected, [{ kind: "default" }]);
+  const defaultActiveJson = JSON.stringify(defaultActiveCard);
+  assert.ok(!defaultActiveJson.includes(":7890"), "mobile single_vpn must not render local default port");
+  assert.ok(defaultActiveJson.includes("default-card-body"), "must use shared default-card-body padding wrapper");
+  assert.ok(defaultActiveJson.includes("vpn_exit_title"));
+  assert.ok(!defaultActiveJson.includes('"card-body"'));
+
+  const findByClass = (node, cls) => {
+    if (!node || typeof node !== "object") return [];
+    const self = typeof node.className === "string" && node.className.split(/\s+/).includes(cls) ? [node] : [];
+    const kids = (node.children ?? []).flatMap(child => findByClass(child, cls));
+    return [...self, ...kids];
+  };
+
+  const relayCard = createDefaultChannelCard({
+    t,
+    channel: { id: "default", mode: "smart", port: 7890, enabled: false, running: false },
+    singleVpn: true,
+    relayRole: "relay",
+    regions: [{ code: "HK", name: "Hong Kong", count: 5, best_latency_ms: 60 }],
+    onMode: () => toggled.push("mode"),
+    onToggle: () => toggled.push("relay"),
+  });
+  const relayJson = JSON.stringify(relayCard);
+  assert.ok(relayJson.includes("vpn_relay_base"));
+  const relayModeSeg = findByClass(relayCard, "default-mode-seg")[0];
+  assert.ok(relayModeSeg, "relay role keeps default mode switcher to avoid layout jump");
+  assert.equal(relayModeSeg.children.length, 3);
+  assert.ok(relayModeSeg.children.every(btn => btn.disabled === true), "relay role disables mode buttons");
+  assert.ok(relayJson.includes("region-grid"), "relay role keeps region selector");
+
+  const directCard = createDefaultChannelCard({
+    t,
+    channel: { id: "default", mode: "smart", port: 7890, enabled: false, running: false, pending: true },
+    singleVpn: true,
+    relayRole: "direct",
+    regions: [{ code: "HK", name: "Hong Kong", count: 5, best_latency_ms: 60 }],
+    onMode: () => toggled.push("mode"),
+    onToggle: () => toggled.push("direct"),
+  });
+  const directJson = JSON.stringify(directCard);
+  assert.ok(directJson.includes("vpn_direct_no_relay"));
+  assert.ok(directJson.includes("vpn_direct_exit"));
+  const directModeSeg = findByClass(directCard, "default-mode-seg")[0];
+  assert.ok(directModeSeg, "direct role keeps default mode switcher to avoid layout jump");
+  assert.ok(directModeSeg.children.every(btn => btn.disabled === true), "direct role disables mode buttons");
+  assert.ok(findByClass(directCard, "switch")[0]?.disabled === true, "pending state disables default switch");
+  assert.ok(!directJson.includes("region-grid"), "direct residential omits region selector");
+
+  const mobileRes = createResidentialList({
+    t,
+    singleVpn: true,
+    channels: [
+      { id: "r1", name: "US Home", port: 7898, transit: "follow_default", enabled: true, running: false, pending: true, latency_ms: null, current_node: "HK-01" },
+      { id: "r2", name: "UK Direct", port: 7899, transit: "direct", enabled: false, running: false },
+    ],
+    onToggle: (id, next) => toggled.push([id, next]),
+  });
+  const resSwitches = findByClass(mobileRes, "switch");
+  assert.equal(resSwitches[0]?.disabled, true, "pending state disables residential switch");
+  assert.equal(resSwitches[1]?.disabled, false, "idle residential switch stays clickable for one-tap swap");
+  const mobileResJson = JSON.stringify(mobileRes);
+  assert.ok(!mobileResJson.includes(":7898"), "mobile single_vpn must not render local residential port");
+  assert.ok(!mobileResJson.includes(":7899"), "mobile single_vpn must not render local residential port");
+  assert.ok(mobileResJson.includes("vpn_exit_title"), "active single_vpn residential shows exit badge even while connecting");
+  assert.ok(mobileResJson.includes("vpn_direct_exit"));
 
   const deskCard = createDefaultChannelCard({
     t,

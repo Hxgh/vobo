@@ -41,13 +41,22 @@
   .view-controls { flex-wrap: nowrap; gap: 6px; }
   .view-controls > .search-box { margin-left: 0; flex: 1; max-width: none; }
   .builtin-rules-grid { grid-template-columns: minmax(0, 1fr); }
-  .builtin-rule-cell {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    padding: 6px 10px;
-  }
   .workspace-scroll { padding-top: 12px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 680px) {
+  .diag-probe-pills {
+    flex: 1 1 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .diag-probe-pill {
+    justify-content: space-between;
+  }
+  .diag-probe-btn {
+    width: 100%;
+    justify-content: center;
+    margin-left: 0;
+  }
 }
 @media (max-width: 639px) {
   .builtin-inline-preview { display: none; }
@@ -64,6 +73,9 @@
     padding: 4px 6px;
     min-height: 26px;
   }
+  .diag-toolbar { flex-wrap: wrap; }
+  .diag-tabs { width: 100%; grid-auto-columns: 1fr; }
+  .diag-search { flex: 1 1 160px; margin-left: 0; }
 }
 @media (min-width: 561px) {
   .diag-narrow-only { display: none !important; }
@@ -75,8 +87,6 @@
   .diag-narrow-only { display: grid; }
   .traffic-chart { height: 84px; }
   .traffic-stats { padding: 5px 10px; }
-  .diag-toolbar { flex-wrap: wrap; }
-  .diag-search { flex: 1 1 100%; margin-left: 0; }
 }
 @media (max-width: 520px) {
   .default-mode-seg {
@@ -85,12 +95,12 @@
     grid-auto-columns: 1fr;
   }
   .selection-strip { flex-wrap: wrap; gap: 6px 10px; }
-  .settings-item:not(.settings-sub-list .settings-item):not(:has(> .settings-item-ctl > .switch)) {
+  .settings-item:not(:has(> .settings-item-ctl > .switch)):not(:has(> .settings-item-ctl > span.mono)) {
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
   .settings-item:has(> .settings-item-ctl > .switch),
-  .settings-sub-list .settings-item {
+  .settings-item:has(> .settings-item-ctl > span.mono) {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 8px 12px;
   }
@@ -100,7 +110,6 @@
   .pair { grid-template-columns: minmax(0, 1fr); }
   .channel-row { gap: 6px; }
   .default-sub-row { flex-wrap: wrap; }
-  .residential-row { flex-wrap: wrap; row-gap: 6px; }
   .settings-scroll { padding: 12px; }
   .settings-item { padding: 10px 12px; }
   dialog { width: calc(100% - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)); }
@@ -142,12 +151,7 @@
   .col-rule-target { width: 156px; }
   .col-rule-sw { width: 72px; }
   .col-rule-act { width: 56px; }
-  .builtin-rule-cell {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    padding: 7px 12px;
-  }
+  .builtin-rule-cell { padding: 7px 12px; }
 }
 @media (min-width: 1440px) {
   :root { --ws-pad: 20px; }

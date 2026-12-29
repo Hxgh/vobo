@@ -12,7 +12,7 @@ import {
   formatDuration,
 } from "@ui/forms.js";
 import { bytes } from "@ui/diag-views.js";
-import { brandMark, createIconButton } from "@ui/icons.js";
+import { createIconButton } from "@ui/icons.js";
 import {
   createSelectControl,
   createSettingsItem,
@@ -211,7 +211,7 @@ async function boot() {
         zeroLabel: opts.zeroLabel,
         title: opts.title,
         focusKey,
-        onCommit,
+        onChange: onCommit,
         onInvalid,
       });
       return createSettingsItem({ title: t(titleKey), control: ctl.el });
@@ -353,9 +353,10 @@ async function boot() {
         };
 
         // 2. Subscriptions
-        const subItems: HTMLElement[] = [];
+        const autoFallbackItems: HTMLElement[] = [];
+        const subRows: HTMLElement[] = [];
         if (cfg) {
-          subItems.push(
+          autoFallbackItems.push(
             createSettingsItem({
               title: t("auto_fallback"),
               sub: t("auto_fallback_hint"),
@@ -444,29 +445,35 @@ async function boot() {
                   ),
                 ),
             });
-            subItems.push(
+            subRows.push(
               createSettingsItem({
                 title: source.name,
                 sub: meta,
-                control: el("div", "sub-row-actions", primaryBtn, refreshBtn, editBtn, delBtn),
+                monoSub: true,
+                control: el("div", "settings-inline-actions settings-sub-actions", primaryBtn, refreshBtn, editBtn, delBtn),
               }),
             );
           }
-          const addSubBtn = button("button sm primary", t("add_subscription"), () =>
-            workspace.addSubscription(() => dialog.open && redraw()),
-          );
-          subItems.push(
-            createSettingsItem({
-              title: t("add_subscription"),
-              control: addSubBtn,
-            }),
-          );
+          if (!subRows.length) {
+            subRows.push(
+              createSettingsItem({
+                title: t("subscriptions"),
+                control: el("span", "muted", "—"),
+              }),
+            );
+          }
         }
         const subscriptionsSection = {
           id: "subscriptions",
           label: t("subscriptions"),
           icon: "globe",
-          items: subItems,
+          action: button("button sm", t("add_subscription"), () =>
+            workspace.addSubscription(() => dialog.open && redraw()),
+          ),
+          groups: [
+            { items: autoFallbackItems },
+            { cls: "settings-sub-list", items: subRows },
+          ],
           note: subError ? noteBanner(subError, "is-bad") : null,
         };
 
@@ -795,17 +802,6 @@ async function boot() {
         };
 
         // 4. About
-        const aboutHead = el(
-          "div",
-          "about-hero",
-          brandMark("active"),
-          el(
-            "div",
-            "about-hero-text",
-            el("strong", "", t("brand")),
-            el("span", "muted mono", versionText ? `v${versionText}` : "—"),
-          ),
-        );
         const aboutSection = {
           id: "about",
           label: t("mobile_about"),
@@ -813,7 +809,6 @@ async function boot() {
           items: [
             createSettingsItem({
               title: t("brand"),
-              sub: aboutHead,
               control: el("span", "muted mono", versionText ? `v${versionText}` : "—"),
             }),
           ],
