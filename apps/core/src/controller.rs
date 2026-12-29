@@ -3,6 +3,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -17,6 +18,18 @@ pub struct Controller {
     pub endpoint: Endpoint,
     pub secret: String,
 }
+// Decode just one view of /connections. In particular, reading totals must not
+// allocate the full array of flows and their metadata on every traffic sample.
+#[derive(Default, Deserialize)]
+struct Connections {
+    connections: Option<Vec<FlowEntry>>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct TrafficTotals {
+    upload_total: Value,
+    download_total: Value,
+}
 fn encode(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
@@ -29,7 +42,12 @@ impl From<&crate::compiler::ChannelUnit> for Controller {
     }
 }
 impl Controller {
-    async fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+    async fn request<T: DeserializeOwned + Default>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<T> {
         tokio::time::timeout(Duration::from_secs(8), async {
             let stream: Box<dyn Stream> = match &self.endpoint {
                 Endpoint::Tcp(addr) => {
@@ -74,10 +92,16 @@ impl Controller {
                     }
                 }
                 if buf.is_empty() {
-                    Ok(Value::Null)
-                } else {
-                    Ok(serde_json::from_slice(&buf)?)
+                    return Ok(T::default());
                 }
+                // A non-object previously behaved like a response with no fields.
+                if path == "/connections"
+                    && buf.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+                {
+                    serde_json::from_slice::<serde::de::IgnoredAny>(&buf)?;
+                    return Ok(T::default());
+                }
+                Ok(serde_json::from_slice(&buf)?)
             };
             tokio::pin!(read);
             tokio::select! {biased;v=&mut read=>v,result=conn=>{result?;read.await}}
@@ -94,7 +118,7 @@ impl Controller {
         self.request("GET", "/proxies", Value::Null).await
     }
     pub async fn select(&self, group: &str, name: &str) -> Result<()> {
-        self.request(
+        self.request::<Value>(
             "PUT",
             &format!("/proxies/{}", encode(group)),
             json!({"name":name}),
@@ -103,7 +127,7 @@ impl Controller {
         Ok(())
     }
     pub async fn delay(&self, name: &str) -> Result<u32> {
-        let v = self
+        let v: Value = self
             .request(
                 "GET",
                 &format!(
@@ -120,20 +144,17 @@ impl Controller {
             .context("unreachable")? as u32)
     }
     pub async fn connections(&self) -> Result<Vec<FlowEntry>> {
-        let v = self.request("GET", "/connections", Value::Null).await?;
-        if v["connections"].is_null() {
-            return Ok(vec![]);
-        }
-        Ok(serde_json::from_value(v["connections"].clone())?)
+        let v: Connections = self.request("GET", "/connections", Value::Null).await?;
+        Ok(v.connections.unwrap_or_default())
     }
     pub async fn traffic_totals(&self) -> Result<(u64, u64)> {
-        let v = self.request("GET", "/connections", Value::Null).await?;
-        let up = v["uploadTotal"].as_u64().unwrap_or(0);
-        let down = v["downloadTotal"].as_u64().unwrap_or(0);
+        let v: TrafficTotals = self.request("GET", "/connections", Value::Null).await?;
+        let up = v.upload_total.as_u64().unwrap_or(0);
+        let down = v.download_total.as_u64().unwrap_or(0);
         Ok((up, down))
     }
     pub async fn close(&self, id: &str) -> Result<()> {
-        self.request(
+        self.request::<Value>(
             "DELETE",
             &format!("/connections/{}", encode(id)),
             Value::Null,
@@ -170,3 +191,56 @@ async fn open_pipe(path: &str) -> Result<tokio::net::windows::named_pipe::NamedP
 }
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn reply<T>(body: &str, read: impl AsyncFnOnce(&Controller) -> Result<T>) -> Result<T> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let controller = Controller {
+            endpoint: Endpoint::Tcp(listener.local_addr()?),
+            secret: String::new(),
+        };
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut lines = BufReader::new(&mut socket).lines();
+            while lines
+                .next_line()
+                .await?
+                .is_some_and(|line| !line.is_empty())
+            {}
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await
+        };
+        let (sent, result) = tokio::join!(serve, read(&controller));
+        sent?;
+        result
+    }
+
+    #[tokio::test]
+    async fn connections_and_totals_decode_only_their_own_fields() -> Result<()> {
+        let body = r#" {
+            "connections":[{"id":"a","chains":["default"],"metadata":{"host":"example.com","extra":[true,3]}}],
+            "uploadTotal":123,"downloadTotal":456
+        }"#;
+        let flows = reply(body, Controller::connections).await?;
+        assert_eq!(flows[0].id, "a");
+        assert_eq!(flows[0].chains, ["default"]);
+        assert_eq!(flows[0].metadata["extra"], json!([true, 3]));
+        assert_eq!(reply(body, Controller::traffic_totals).await?, (123, 456));
+        for empty in ["", "null", "[]", "{}", r#"{"connections":null}"#] {
+            assert!(reply(empty, Controller::connections).await?.is_empty());
+            assert_eq!(reply(empty, Controller::traffic_totals).await?, (0, 0));
+        }
+        let invalid = r#"{"connections":[{"upload":false}],"uploadTotal":-1,"downloadTotal":42}"#;
+        assert!(reply(invalid, Controller::connections).await.is_err());
+        assert_eq!(reply(invalid, Controller::traffic_totals).await?, (0, 42));
+        assert!(reply("{", Controller::traffic_totals).await.is_err());
+        Ok(())
+    }
+}

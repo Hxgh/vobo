@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vobo_proto::*;
 pub type Samples = BTreeMap<String, u32>;
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Selector {
     pub current: Option<String>,
@@ -21,22 +21,24 @@ pub fn pool<'a>(
     regions: bool,
 ) -> Vec<&'a ProxyNode> {
     let d = &cfg.default_channel;
-    let mut sources: Vec<_> = cfg.subscriptions.iter().filter(|s| s.enabled).collect();
-    sources.sort_by_key(|s| (Some(&s.id) != d.active_subscription_id.as_ref(), s.priority));
-    let mut ids: Vec<_> = sources.iter().map(|s| &s.id).collect();
-    let filter = match transit {
+    let sources = cfg.subscriptions.iter().filter(|s| s.enabled);
+    let (ids, filter) = match transit {
         Some(Transit::Direct) => return vec![],
         Some(Transit::SelectedSubscriptions {
             subscription_ids,
             regions,
         }) => {
-            ids = subscription_ids
+            let enabled: BTreeSet<_> = sources.map(|s| &s.id).collect();
+            let ids = subscription_ids
                 .iter()
-                .filter(|id| ids.contains(id))
+                .filter(|id| enabled.contains(id))
                 .collect();
-            regions
+            (ids, regions)
         }
         _ => {
+            let mut sources: Vec<_> = sources.collect();
+            sources.sort_by_key(|s| (Some(&s.id) != d.active_subscription_id.as_ref(), s.priority));
+            let mut ids: Vec<_> = sources.into_iter().map(|s| &s.id).collect();
             if !d.auto_fallback_subscriptions {
                 if let Some(id) = &d.active_subscription_id {
                     ids.retain(|i| *i == id);
@@ -44,31 +46,43 @@ pub fn pool<'a>(
                     ids.truncate(1);
                 }
             }
-            &d.selected_regions
+            (ids, &d.selected_regions)
         }
     };
-    let all: Vec<_> = ids
-        .into_iter()
-        .flat_map(|id| {
-            nodes.iter().filter(move |n| {
-                &n.subscription_id == id
-                    && crate::region::eligible(n, &cfg.policy, transit.is_some())
-            })
-        })
-        .collect();
-    if !regions || filter.is_empty() {
-        return all;
+    let eligible = |n: &&ProxyNode| crate::region::eligible(n, &cfg.policy, transit.is_some());
+    let mut all = Vec::new();
+    match ids.as_slice() {
+        [] => return all,
+        [id] => all.extend(
+            nodes
+                .iter()
+                .filter(|n| &n.subscription_id == *id && eligible(n)),
+        ),
+        _ => {
+            // Snapshots normally have one run per subscription. Preserve interleaved
+            // runs and explicit source order without scanning every node for each ID.
+            let mut runs = BTreeMap::new();
+            for run in nodes.chunk_by(|a, b| a.subscription_id == b.subscription_id) {
+                runs.entry(&run[0].subscription_id)
+                    .or_insert_with(Vec::new)
+                    .push(run);
+            }
+            for id in ids {
+                if let Some(parts) = runs.get(id) {
+                    for part in parts {
+                        all.extend(part.iter().filter(eligible));
+                    }
+                }
+            }
+        }
     }
-    let selected: Vec<_> = all
-        .iter()
-        .copied()
-        .filter(|n| filter.contains(&n.region))
-        .collect();
-    if selected.is_empty() && d.empty_region_policy == EmptyRegionPolicy::FallbackAll {
-        all
-    } else {
-        selected
+    if regions && !filter.is_empty() {
+        let selected = |n: &&ProxyNode| filter.contains(&n.region);
+        if d.empty_region_policy == EmptyRegionPolicy::StrictLock || all.iter().any(selected) {
+            all.retain(selected);
+        }
     }
+    all
 }
 impl Selector {
     pub fn since(&self) -> u64 {
@@ -117,20 +131,37 @@ impl Selector {
         p: &SelectionPolicy,
         now: u64,
     ) -> Vec<&'a ProxyNode> {
+        self.rank_top(pool, samples, p, now, usize::MAX)
+    }
+    pub(crate) fn rank_top<'a>(
+        &self,
+        pool: Vec<&'a ProxyNode>,
+        samples: &Samples,
+        p: &SelectionPolicy,
+        now: u64,
+        limit: usize,
+    ) -> Vec<&'a ProxyNode> {
+        if limit == 0 || samples.is_empty() {
+            return vec![];
+        }
         let mut priority = BTreeMap::new();
-        let mut ranked = Vec::new();
-        for n in pool {
+        let mut ranked = Vec::with_capacity(pool.len().min(samples.len()));
+        for (index, n) in pool.iter().enumerate() {
             let idx = priority.len();
-            priority.entry(&n.subscription_id).or_insert(idx);
-            if self.ready(&n.id, now) && samples.get(&n.id).is_some_and(|d| *d > 0) {
-                ranked.push(n);
+            let source = *priority.entry(&n.subscription_id).or_insert(idx);
+            if self.ready(&n.id, now)
+                && let Some(&ms) = samples.get(&n.id).filter(|&&ms| ms > 0)
+            {
+                // The original index preserves stable ties, including at the Top-K boundary.
+                ranked.push((tier(ms, p), source, ms, index));
             }
         }
-        ranked.sort_by_key(|n| {
-            let ms = samples[&n.id];
-            (tier(ms, p), priority[&n.subscription_id], ms)
-        });
-        ranked
+        if ranked.len() > limit {
+            ranked.select_nth_unstable(limit);
+            ranked.truncate(limit);
+        }
+        ranked.sort_unstable();
+        ranked.iter().map(|&(_, _, _, i)| pool[i]).collect()
     }
     pub fn choose(
         &mut self,
@@ -149,7 +180,6 @@ impl Selector {
             }
             return self.current.clone();
         }
-        let best = ranked.first().map(|n| n.id.clone());
         if let Some(old) = self.current.as_ref()
             && ranked.iter().any(|n| &n.id == old)
         {
@@ -165,8 +195,86 @@ impl Selector {
             }
         }
         self.streak = 0;
-        self.current = best;
+        self.current = ranked.first().map(|n| n.id.clone());
         self.since = now;
         self.current.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, source: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.into(),
+            subscription_id: source.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pool_preserves_source_order_and_interleaved_runs() {
+        let mut cfg = CoreConfig::default();
+        for id in ["a", "b", "c"] {
+            cfg.subscriptions.push(SubscriptionSource {
+                id: id.into(),
+                enabled: id != "c",
+                ..Default::default()
+            });
+        }
+        cfg.default_channel.active_subscription_id = Some("b".into());
+        let mut nodes = [
+            node("1", "a"),
+            node("2", "b"),
+            node("3", "a"),
+            node("4", "c"),
+        ];
+        assert_eq!(
+            pool(&cfg, &nodes, None, true),
+            [&nodes[1], &nodes[0], &nodes[2]]
+        );
+        let transit = Transit::SelectedSubscriptions {
+            subscription_ids: vec!["a".into(), "c".into(), "b".into()],
+            regions: vec![],
+        };
+        assert_eq!(
+            pool(&cfg, &nodes, Some(&transit), true),
+            [&nodes[0], &nodes[2], &nodes[1]]
+        );
+        nodes[2].region = "HK".into();
+        cfg.default_channel.selected_regions = vec!["HK".into()];
+        assert_eq!(pool(&cfg, &nodes, None, true), [&nodes[2]]);
+    }
+
+    #[test]
+    fn top_k_keeps_source_priority_and_stable_latency_ties() {
+        let policy = SelectionPolicy::default();
+        let mut selector = Selector::default();
+        let mut nodes = vec![
+            node("missing", "a"),
+            node("fast", "b"),
+            node("slow", "a"),
+            node("cold", "a"),
+            node("zero", "a"),
+        ];
+        let mut samples = Samples::from([
+            ("fast".into(), 10),
+            ("slow".into(), 600),
+            ("cold".into(), 5),
+            ("zero".into(), 0),
+        ]);
+        selector.record("cold", false, 0, &policy);
+        for i in (0..32).rev() {
+            let id = format!("tie-{i}");
+            nodes.push(node(&id, "a"));
+            samples.insert(id, 200);
+        }
+        let mut expected: Vec<_> = nodes[5..].iter().collect();
+        expected.extend([&nodes[1], &nodes[2]]);
+        for k in [0, 1, 4, 32, 33, 34, usize::MAX] {
+            let top = selector.rank_top(nodes.iter().collect(), &samples, &policy, 1, k);
+            assert_eq!(top, expected[..k.min(expected.len())]);
+        }
     }
 }

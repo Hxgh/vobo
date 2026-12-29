@@ -158,7 +158,7 @@ export function createNodesView({
 
   const dwellIcon = icon("clock");
   dwellIcon.classList.add("strip-icon");
-  const dwellNode = el("span", "strip-dwell muted mono", dwellIcon, el("span", "", formatDwell(t, d.dwell_remaining_secs)));
+  const dwellNode = el("span", "strip-dwell muted mono", dwellIcon, el("span", "dwell-remaining", formatDwell(t, d.dwell_remaining_secs)));
   const metaGroup = el("div", "selection-strip-meta", dwellNode);
   if (pinnedId) {
     metaGroup.append(button("text-action strip-action", t("resume_auto"), () => onPin?.(null)));

@@ -416,7 +416,7 @@ export function createDefaultChannelCard(opts) {
     }
     metaLine.append(
       el("span", "meta-sep"),
-      el("span", "mono", t("dwell_label") + " " + formatDwell(t, channel.dwell_remaining_secs)),
+      el("span", "mono dwell-remaining", t("dwell_label") + " " + formatDwell(t, channel.dwell_remaining_secs)),
     );
     if (channel.protocol) {
       metaLine.append(el("span", "meta-sep"), el("span", "mono", String(channel.protocol).toUpperCase()));

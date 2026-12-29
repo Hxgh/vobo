@@ -22,6 +22,11 @@ export function diagnostics(t, transport, events, run, getStatus) {
   let closed = false;
   let last = -1;
   let timer;
+  let sampling = false;
+  let trafficDue = false;
+  let revision = 0;
+  let trafficError = "";
+  let renderedStatus;
 
   const layersHost = el("div", "diag-section");
   const probeHost = el("div", "diag-section");
@@ -40,6 +45,7 @@ export function diagnostics(t, transport, events, run, getStatus) {
       activeTab = id;
       syncControls();
       renderActiveTab(true);
+      void sample(false);
     });
     b.setAttribute("role", "tab");
     b.setAttribute("aria-pressed", String(id === activeTab));
@@ -61,8 +67,10 @@ export function diagnostics(t, transport, events, run, getStatus) {
   const clearBtn = button("button sm", t("clear"), () =>
     run(async () => {
       await transport.clearLogs();
+      if (closed) return;
+      revision++;
       rawLogs = [];
-      renderActiveTab();
+      if (activeTab === "logs") renderActiveTab();
     }, m.error),
   );
 
@@ -107,6 +115,8 @@ export function diagnostics(t, transport, events, run, getStatus) {
 
   function renderLayers() {
     const snap = getStatus?.();
+    if (snap && snap === renderedStatus) return;
+    renderedStatus = snap;
     const failedLayers = (snap?.residential_channels ?? [])
       .filter((ch) => ch.locked && ch.locked_reason)
       .map((ch) => ch.locked_reason);
@@ -155,8 +165,10 @@ export function diagnostics(t, transport, events, run, getStatus) {
           onDisconnect: (id) =>
             run(async () => {
               await transport.closeFlow(id);
+              if (closed) return;
+              revision++;
               rawFlows = rawFlows.filter((f) => f.id !== id);
-              renderActiveTab();
+              if (activeTab === "connections") renderActiveTab();
             }, m.error),
         }),
       );
@@ -175,46 +187,63 @@ export function diagnostics(t, transport, events, run, getStatus) {
     tabBody.replaceChildren(createDiagnosticTimeline({ t, events }));
   }
 
-  async function sample() {
-    if (closed || !m.dialog.open) return;
-    renderLayers();
-    const errors = [];
-    const [trafficRes, flowsRes, logsRes] = await Promise.allSettled([
-      transport.traffic(),
-      transport.flows(),
-      transport.logs(),
-    ]);
-    if (closed || !m.dialog.open) return;
-    if (trafficRes.status === "fulfilled") {
-      for (const item of (trafficRes.value ?? []).slice(-60)) {
-        if (item.timestamp > last) {
-          chart.update(item);
-          last = item.timestamp;
+  const visible = () => !closed && m.dialog.open && !document.hidden;
+  const read = async (method) => method && transport[method]();
+
+  async function sample(withTraffic = true) {
+    if (!visible()) return;
+    // Coalesce tab changes while IPC is pending. Only the regular tick or
+    // returning to the foreground should start a new traffic measurement.
+    const request = ++revision;
+    trafficDue ||= withTraffic;
+    if (sampling) return;
+    sampling = true;
+    const measure = trafficDue;
+    trafficDue = false;
+    const detail = activeTab === "connections" ? "flows" : activeTab === "logs" ? "logs" : null;
+    const [traffic, rows] = await Promise.allSettled([read(measure && "traffic"), read(detail)]);
+    sampling = false;
+    if (!visible()) return;
+    if (trafficDue) return void sample();
+    if (measure) {
+      trafficError = traffic.status === "rejected" ? String(traffic.reason) : "";
+      if (traffic.status === "fulfilled") {
+        const fresh = [];
+        for (const item of (traffic.value ?? []).slice(-60)) {
+          if (item.timestamp > last) {
+            fresh.push(item);
+            last = item.timestamp;
+          }
         }
+        chart.updateBatch(fresh);
       }
-    } else {
-      errors.push(String(trafficRes.reason));
+      renderLayers();
+      timer = setTimeout(sample, 1500);
     }
-    if (flowsRes.status === "fulfilled") {
-      rawFlows = flowsRes.value ?? [];
-    } else {
-      errors.push(String(flowsRes.reason));
+    if (request !== revision) return void sample(false);
+    if (rows.status === "fulfilled") {
+      if (detail === "flows") rawFlows = rows.value ?? [];
+      if (detail === "logs") rawLogs = rows.value ?? [];
     }
-    if (logsRes.status === "fulfilled") {
-      rawLogs = logsRes.value ?? [];
-    } else {
-      errors.push(String(logsRes.reason));
-    }
-    renderLayers();
-    renderActiveTab();
-    m.error.textContent = errors.join(" · ");
-    if (!closed && m.dialog.open) timer = setTimeout(sample, 1500);
+    if (detail || measure) renderActiveTab();
+    const detailError = rows.status === "rejected" ? String(rows.reason) : "";
+    m.error.textContent = [trafficError, detailError].filter(Boolean).join(" · ");
   }
 
-  m.dialog.addEventListener("close", () => {
+  function syncVisibility() {
+    clearTimeout(timer);
+    if (visible()) void sample();
+  }
+
+  function dispose() {
     closed = true;
     clearTimeout(timer);
-  });
+    document.removeEventListener("visibilitychange", syncVisibility);
+    window.removeEventListener("pagehide", dispose);
+  }
+  m.dialog.addEventListener("close", dispose, { once: true });
+  document.addEventListener("visibilitychange", syncVisibility);
+  window.addEventListener("pagehide", dispose, { once: true });
   syncControls();
   renderLayers();
   renderProbe();

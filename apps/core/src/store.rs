@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -50,9 +50,11 @@ impl Store {
     /// Returns true if any known store file in `dir` still uses the legacy `VOBO\x01` header.
     pub fn has_legacy_files(dir: &Path) -> bool {
         KNOWN_FILES.iter().any(|name| {
-            fs::read(dir.join(name))
-                .ok()
-                .is_some_and(|b| b.starts_with(HEADER))
+            let mut prefix = [0; HEADER.len()];
+            fs::File::open(dir.join(name))
+                .and_then(|mut file| file.read_exact(&mut prefix))
+                .is_ok()
+                && prefix == HEADER
         })
     }
     /// Eagerly migrates all legacy `VOBO\x01` files in this directory to plain `0600` JSON.

@@ -32,7 +32,7 @@ import {
 import { parseSubscriptionQr } from "./qr.js";
 import { parseSyncPreview } from "./sync.js";
 import { listenerAuth } from "./editors.js";
-import { VOBO_DEFAULTS, parseThresholds, proxyUrl, routeSteps } from "./workspace.js";
+import { VOBO_DEFAULTS, createWorkspace, parseThresholds, proxyUrl, routeSteps } from "./workspace.js";
 import { DURATION_PRESETS, decomposeDuration, formatDuration, uid } from "./forms.js";
 
 const read = name => readFileSync(new URL(name, import.meta.url), "utf8");
@@ -122,6 +122,7 @@ class NodeStub {
   replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(type, fn) { this[type] = fn; }
   cloneNode() { return Object.assign(new NodeStub(this.tag), this); }
+  querySelector(selector) { return this.findClass(selector.slice(1))[0] ?? null; }
   find(tag) {
     return [this, ...this.children.flatMap(child => child instanceof NodeStub ? child.find(tag) : [])]
       .filter(node => node.tag === tag);
@@ -480,7 +481,7 @@ test("duration helpers, presets and VOBO_DEFAULTS stay consistent", () => {
   assert.equal(VOBO_DEFAULTS.listen_port, 7890);
   assert.equal(VOBO_DEFAULTS.rule_update_interval_secs, 86400);
   assert.equal(VOBO_DEFAULTS.sample_interval_secs, 60);
-  assert.deepEqual(VOBO_DEFAULTS.latency_thresholds_ms, [600, 900, 1500]);
+  assert.deepEqual(VOBO_DEFAULTS.latency_thresholds_ms, [300, 600, 1200]);
   assert.equal(VOBO_DEFAULTS.degrade_confirm_count, 2);
   assert.equal(VOBO_DEFAULTS.min_dwell_secs, 300);
   assert.equal(VOBO_DEFAULTS.circuit_breaker_base_secs, 120);
@@ -601,4 +602,145 @@ test("unified overview hides local ports in single_vpn mode and shows scope badg
     channels: [{ id: "r1", name: "US Home", port: 7898, ruleCount: 2, enabled: true, running: true }],
   });
   assert.ok(JSON.stringify(deskRes).includes("scope_port_and 2 scope_rules_unit"));
+});
+
+test("dwell ticks keep the workspace and node table intact; fresh samples invalidate rows", async ctx => {
+  mockDocument(ctx);
+  const root = new NodeStub("main");
+  const status = (secs, revision = 1) => ({
+    state: "running", sample_revision: revision,
+    default_channel: { running: true, current_node: "HK", dwell_remaining_secs: secs, cooldown_count: 0 },
+  });
+  let accept;
+  let reads = 0;
+  const app = await createWorkspace({
+    root, t: k => k, systemProxy: true,
+    transport: {
+      onStatus(cb) { accept = cb; },
+      getConfig: () => ({
+        default_channel: { enabled: true, port: 7890, mode: "smart" },
+        subscriptions: [{ id: "s", name: "Example", enabled: true }],
+      }),
+      getStatus: () => status(62),
+      nodes() {
+        reads++;
+        return [{ id: "a", name: "HK", latency_ms: 80 }, { id: "b", name: "JP", latency_ms: 90 + reads }];
+      },
+    },
+  });
+  ctx.after(() => app.destroy());
+  const card = root.querySelector(".default-card");
+  accept(status(61));
+  assert.equal(root.querySelector(".default-card"), card);
+  assert.equal(root.querySelector(".dwell-remaining").textContent, "dwell_label 1m 01s");
+  root.findClass("panel-tab")[1].click();
+  await new Promise(resolve => setImmediate(resolve));
+  const table = root.querySelector(".nodes-table");
+  assert.ok(table);
+  accept(status(60));
+  accept(status(59));
+  assert.equal(root.querySelector(".nodes-table"), table);
+  assert.equal(root.querySelector(".dwell-remaining").textContent, "59s");
+  assert.equal(reads, 1);
+  accept(status(58, 2));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.notEqual(root.querySelector(".nodes-table"), table);
+});
+
+test("traffic history paints once while retaining exact and estimated totals", ctx => {
+  mockDocument(ctx);
+  const t = k => k;
+  const batch = createTrafficChart({ t });
+  const single = createTrafficChart({ t });
+  const polygon = batch.el.find("polygon")[0];
+  const paint = ctx.mock.method(polygon, "setAttribute");
+  const samples = Array.from({ length: 60 }, (_, i) => ({
+    timestamp: i * 2, up: i, down: i + 1,
+    upload_total: i === 30 ? 100 : null, downloadTotal: i * 100,
+  }));
+  for (const sample of samples) single.update(sample);
+  batch.updateBatch(samples);
+  batch.updateBatch([]);
+  assert.equal(paint.mock.callCount(), 1);
+  assert.equal(JSON.stringify(batch.el), JSON.stringify(single.el));
+});
+
+test("diagnostics coalesces tab changes, retries failures and pauses in the background", async ctx => {
+  const { diagnostics } = await import("./diagnostics.js");
+  mockDocument(ctx);
+  ctx.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.window = new EventTarget();
+  ctx.after(() => { delete globalThis.window; });
+  globalThis.document = Object.assign(new EventTarget(), document, {
+    body: new NodeStub("body"),
+    createElement(tag) {
+      const node = new NodeStub(tag);
+      node.classList.remove = name => node.classList.toggle(name, false);
+      if (tag === "dialog") node.showModal = () => { node.open = true; };
+      return node;
+    },
+  });
+  const calls = [];
+  const first = Promise.withResolvers();
+  const delayed = Promise.withResolvers();
+  const pending = [first, delayed];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const visible = value => {
+    document.hidden = !value;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  let failed = false;
+  diagnostics(k => k, {
+    traffic() { calls.push("traffic"); return []; },
+    flows() { calls.push("flows"); return pending.shift()?.promise ?? []; },
+    logs() {
+      calls.push("logs");
+      if (!failed) { failed = true; throw Error("offline"); }
+      return [{ timestamp: 1, message: "ready" }];
+    },
+  }, [], action => action());
+  const dialog = document.body.find("dialog")[0];
+  const [connections, logs, timeline] = dialog.findClass("diag-tabs")[0].children;
+  const error = dialog.findClass("feedback")[0];
+  logs.click();
+  timeline.click();
+  logs.click();
+  assert.deepEqual(calls.splice(0), ["traffic", "flows"]);
+  first.reject(Error("stale"));
+  await flush();
+  assert.deepEqual(calls.splice(0), ["logs"]);
+  assert.match(error.textContent, /offline/);
+  assert.doesNotMatch(error.textContent, /stale/);
+  ctx.mock.timers.tick(1500);
+  await flush();
+  assert.deepEqual(calls.splice(0), ["traffic", "logs"]);
+  assert.equal(error.textContent, "");
+  assert.match(dialog.find("pre")[0].children[0], /ready/);
+
+  timeline.click();
+  await flush();
+  ctx.mock.timers.tick(1500);
+  await flush();
+  assert.deepEqual(calls.splice(0), ["traffic"]);
+  connections.click();
+  assert.deepEqual(calls.splice(0), ["flows"]);
+  visible(false);
+  ctx.mock.timers.tick(6000);
+  assert.deepEqual(calls, []);
+  visible(true);
+  assert.deepEqual(calls, []);
+  delayed.reject(Error("stale"));
+  await flush();
+  assert.deepEqual(calls.splice(0), ["traffic", "flows"]);
+  assert.equal(error.textContent, "");
+
+  ctx.mock.timers.tick(1500);
+  assert.deepEqual(calls.splice(0), ["traffic", "flows"]);
+  dialog.close();
+  await flush();
+  visible(false);
+  visible(true);
+  ctx.mock.timers.tick(6000);
+  assert.deepEqual(calls, []);
 });

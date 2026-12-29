@@ -103,10 +103,10 @@ fn sticky_dwell_and_immediate_loss() {
         let ranked = s.rank(pool(&c, &n, None, true), &samples, &c.policy, now);
         s.choose(&ranked, &samples, &c.policy, now).unwrap()
     };
-    assert_eq!(pick(500, 200, 0), "a");
-    assert_eq!(pick(550, 180, 301), "a");
-    assert_eq!(pick(700, 200, 302), "a");
-    assert_eq!(pick(700, 200, 303), "b");
+    assert_eq!(pick(250, 200, 0), "a");
+    assert_eq!(pick(299, 180, 301), "a");
+    assert_eq!(pick(300, 200, 302), "a");
+    assert_eq!(pick(550, 90, 303), "b");
     for t in 304..309 {
         assert_eq!(pick(200, 700, t), "b");
     }
@@ -137,8 +137,30 @@ fn serde_defaults() {
     assert_eq!(c.default_channel.listen_host, "127.0.0.1");
     assert_eq!(c.default_channel.port, 7890);
     assert_eq!(ResidentialChannelConfig::at(1).unwrap().port, 7899);
-    assert_eq!(c.policy.latency_thresholds_ms, [600, 900, 1500]);
+    assert_eq!(c.policy.latency_thresholds_ms, [300, 600, 1200]);
+    assert_eq!(c.policy.sample_interval_secs, 60);
+    assert_eq!(c.policy.degrade_confirm_count, 2);
+    assert_eq!(c.policy.min_dwell_secs, 300);
+    assert_eq!(c.policy.circuit_breaker_base_secs, 120);
     assert_eq!(serde_json::from_value::<CoreConfig>(json!(c)).unwrap(), c);
+}
+#[test]
+fn latency_tiers_use_new_boundaries_without_overwriting_saved_values() {
+    let defaults = SelectionPolicy::default();
+    assert_eq!(
+        [299, 300, 599, 600, 1199, 1200].map(|ms| tier(ms, &defaults)),
+        [0, 1, 1, 2, 2, 3]
+    );
+    let saved: CoreConfig = serde_json::from_value(json!({
+        "policy": {
+            "latency_thresholds_ms": [600, 900, 1500],
+            "sample_interval_secs": 180
+        }
+    }))
+    .unwrap();
+    assert_eq!(saved.policy.latency_thresholds_ms, [600, 900, 1500]);
+    assert_eq!(saved.policy.sample_interval_secs, 180);
+    assert_eq!(tier(550, &saved.policy), 0);
 }
 #[test]
 fn pinned_selector_fallback_and_accessors() {

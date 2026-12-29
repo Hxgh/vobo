@@ -173,29 +173,34 @@ export function createTrafficChart({ t, capacity = 60 }) {
     return { key, line, stats, arrow: i ? "↑" : "↓", estimate: 0 };
   });
   let previousTime;
-  function update(sample) {
-    const elapsed = Math.max(0, sample.timestamp - previousTime) || 0;
-    previousTime = sample.timestamp;
-    history.push({ upload: sample.up, download: sample.down });
-    if (history.length > size) history.shift();
+  function updateBatch(samples) {
+    if (!samples.length) return;
+    // Integrate every interval, but only paint the final visible window.
+    for (const sample of samples) {
+      const elapsed = Math.max(0, sample.timestamp - previousTime) || 0;
+      previousTime = sample.timestamp;
+      const rates = { upload: sample.up, download: sample.down };
+      history.push(rates);
+      if (history.length > size) history.shift();
+      for (const entry of series) {
+        entry.exact = sample[entry.key + "_total"] ?? sample[entry.key + "Total"];
+        entry.estimate = entry.exact ?? entry.estimate + rates[entry.key] * elapsed;
+      }
+    }
     const max = Math.max(1, ...history.flatMap((s) => [s.upload, s.download]));
     for (const entry of series) {
-      const { key, line, stats, arrow } = entry;
+      const { key, line, stats, arrow, exact } = entry;
       const rates = history.map((s) => s[key]);
-      const exact = sample[key + "_total"] ?? sample[key + "Total"];
-      entry.estimate = exact ?? entry.estimate + rates.at(-1) * elapsed;
       const pts = rates.map((rate, i) => {
         const x = (600 * (size - history.length + i)) / (size - 1);
         return [x, 128 - (112 * rate) / max];
       });
-      line.setAttribute("points", pts.map(([x, y]) => x + "," + y).join(" "));
+      const points = pts.map(([x, y]) => x + "," + y).join(" ");
+      line.setAttribute("points", points);
       if (key === "download" && pts.length) {
         const firstX = pts[0][0];
         const lastX = pts.at(-1)[0];
-        area.setAttribute(
-          "points",
-          `${firstX},128 ${pts.map(([x, y]) => x + "," + y).join(" ")} ${lastX},128`,
-        );
+        area.setAttribute("points", `${firstX},128 ${points} ${lastX},128`);
       }
       stats.replaceChildren(
         el("span", "legend-swatch " + key),
@@ -205,7 +210,7 @@ export function createTrafficChart({ t, capacity = 60 }) {
       );
     }
   }
-  return { el: root, update };
+  return { el: root, update: (sample) => updateBatch([sample]), updateBatch };
 }
 
 export function createConnectionTable({ t, connections = [], onDisconnect }) {

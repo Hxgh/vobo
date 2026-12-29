@@ -114,8 +114,9 @@ fn node(n: &ProxyNode, name: &str) -> Result<Value> {
     Ok(v)
 }
 fn group(name: &str, items: impl Iterator<Item = String>) -> Value {
-    let choices: Vec<_> = std::iter::once("REJECT".to_string()).chain(items).collect();
-    json!({"name":name,"type":"select","proxies":choices})
+    let mut group = json!({"name":name,"type":"select"});
+    group["proxies"] = std::iter::once("REJECT".to_string()).chain(items).collect();
+    group
 }
 impl Compiler {
     pub fn new(root: &Path, topology: Topology) -> Self {
@@ -132,7 +133,7 @@ impl Compiler {
     fn token(&self, key: &str) -> String {
         format!("{:x}", Sha256::digest(format!("{}{key}", self.seed)))
     }
-    fn render(&self, id: &str, p: Parts) -> Result<ChannelUnit> {
+    fn render(&self, id: &str, mut p: Parts) -> Result<ChannelUnit> {
         let secret = self.token(&format!("controller:{id}"));
         let tag = &self.token(&format!("path:{id}"))[..12];
         let (key, endpoint) = if cfg!(windows) {
@@ -156,18 +157,27 @@ impl Compiler {
                 l["port"].as_u64().unwrap() as u16,
             ));
         }
-        let mut config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false,"listeners":p.listeners,"proxy-groups":p.groups,"proxies":p.nodes,"rules":p.rules,"find-process-mode":"off","geo-auto-update":false});
+        let has_rule_providers =
+            id == "default" && p.rules.iter().any(|r| r.starts_with("RULE-SET,"));
+        if self.topology == Topology::SingleInstance {
+            // Restrict implicit GLOBAL group so bare transit nodes or DIRECT cannot be selected.
+            p.groups
+                .push(json!({"name": "GLOBAL", "type": "select", "proxies": ["REJECT"]}));
+        }
+        // Move the assembled trees into the config instead of reserializing them with json!().
+        let mut config = json!({(key):endpoint,"secret":secret,"mode":"rule","profile":{"store-selected":false},"unified-delay":false});
+        config["listeners"] = Value::Array(p.listeners);
+        config["proxy-groups"] = Value::Array(p.groups);
+        config["proxies"] = Value::Array(p.nodes);
+        config["rules"] = p.rules.into();
+        config["find-process-mode"] = json!("off");
+        config["geo-auto-update"] = json!(false);
         config["skip-auth-prefixes"] = json!([]);
-        let has_rule_providers = id == "default" && p.rules.iter().any(|r| r.starts_with("RULE-SET,"));
         if has_rule_providers {
             config["rule-providers"] =
                 rules::providers(self.rule_dir.as_deref().context("missing rule directory")?)?;
         }
         if self.topology == Topology::SingleInstance {
-            // Restrict implicit GLOBAL group so bare transit nodes or DIRECT cannot be selected.
-            let mut groups = p.groups;
-            groups.push(json!({"name": "GLOBAL", "type": "select", "proxies": ["REJECT"]}));
-            config["proxy-groups"] = json!(groups);
             // VpnService owns routes. Go injects its duplicate of the established fd.
             config["ipv6"] = json!(true);
             config["tun"] = json!({
@@ -372,23 +382,37 @@ impl Compiler {
                 },
             ));
         }
-        let mut shared: BTreeMap<_, _> = if !single || d.enabled {
-            pool(c, nodes, None, false)
-                .into_iter()
-                .map(|n| (&n.id, n))
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
+        let mut shared = BTreeMap::new();
+        let mut ranked = BTreeMap::new();
+        let max_k = enabled_residential
+            .iter()
+            .map(|ch| ch.top_k_candidates)
+            .max()
+            .unwrap_or(0);
+        // Rank each transit policy once per compilation. Visit in reverse to preserve
+        // the shared sampler's last-entry-wins behavior even for duplicate node IDs.
+        for ch in enabled_residential.iter().rev() {
+            ranked.entry(&ch.transit).or_insert_with(|| {
+                let candidates = pool(c, nodes, Some(&ch.transit), true);
+                for &n in candidates.iter().rev() {
+                    shared.entry(&n.id).or_insert(n);
+                }
+                Selector::default().rank_top(candidates, samples, &c.policy, 0, max_k)
+            });
+        }
         // Keep the executable group region-agnostic; Rust enforces selected_regions and StrictLock.
         // In single-instance residential-exclusive mode, do not emit a default proxy group at all.
         if !single || d.enabled {
+            let default_nodes = pool(c, nodes, None, false);
+            for &n in default_nodes.iter().rev() {
+                shared.entry(&n.id).or_insert(n);
+            }
             main.groups.push(group(
                 "default",
-                pool(c, nodes, None, false).iter().map(|n| n.id.clone()),
+                default_nodes.into_iter().map(|n| n.id.clone()),
             ));
         }
-        for ch in c.residential_channels.iter().filter(|ch| ch.enabled) {
+        for ch in enabled_residential {
             let exit = c
                 .exits
                 .iter()
@@ -435,12 +459,10 @@ impl Compiler {
                 Some(&auth),
                 Some(&probe),
             ));
-            let candidates = pool(c, nodes, Some(&ch.transit), true);
-            shared.extend(candidates.iter().map(|n| (&n.id, *n)));
-            let mut hops: Vec<_> = Selector::default()
-                .rank(candidates, samples, &c.policy, 0)
-                .into_iter()
+            let mut hops: Vec<_> = ranked[&ch.transit]
+                .iter()
                 .take(ch.top_k_candidates)
+                .copied()
                 .map(Some)
                 .collect();
             if ch.transit == Transit::Direct {
@@ -503,10 +525,10 @@ impl Compiler {
                 main.nodes.extend(part.nodes);
                 main.probes.extend(part.probes);
             } else {
-                if c.rules
-                    .iter()
-                    .any(|r| r.enabled && r.target == RuleTarget::Residential(id.clone()))
-                {
+                if c.rules.iter().any(|r| {
+                    r.enabled
+                        && matches!(&r.target, RuleTarget::Residential(target) if target == id)
+                }) {
                     let host = local_host(&ch.listen_host);
                     let mut bridge = json!({"type":"socks5","name":format!("bridge-{id}"),"server":host,"port":ch.port});
                     if let Some(a) = &ch.auth {
@@ -550,4 +572,61 @@ pub fn local_host(host: &str) -> &str {
         "::" => "::1",
         h => h,
     }
+}
+
+#[test]
+fn shared_transit_ranking_preserves_per_channel_k_and_filters() -> Result<()> {
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.subscriptions.push(SubscriptionSource {
+        id: "s".into(),
+        ..Default::default()
+    });
+    c.exits.push(ResidentialExit {
+        id: "x".into(),
+        server: "192.0.2.1".into(),
+        port: 443,
+        ..Default::default()
+    });
+    let selected = Transit::SelectedSubscriptions {
+        subscription_ids: vec!["s".into()],
+        regions: vec!["HK".into()],
+    };
+    for (id, port, transit, top_k_candidates) in [
+        ("both", 7898, Transit::FollowDefault, 2),
+        ("hk", 7899, selected, 1),
+        ("fast", 7900, Transit::FollowDefault, 1),
+    ] {
+        c.residential_channels.push(ResidentialChannelConfig {
+            enabled: true,
+            id: id.into(),
+            exit_id: "x".into(),
+            port,
+            transit,
+            top_k_candidates,
+            ..Default::default()
+        });
+    }
+    let nodes = ["HK", "US", "SG"].map(|region| ProxyNode {
+        id: region.into(),
+        region: region.into(),
+        protocol: "socks5".into(),
+        subscription_id: "s".into(),
+        ..Default::default()
+    });
+    let samples = Samples::from([("HK".into(), 30), ("US".into(), 10), ("SG".into(), 20)]);
+    let compiler = Compiler::new(Path::new("."), Topology::MultiProcess);
+    let units = compiler.compile(&c, &nodes, &samples)?;
+    let hops = |i: usize| {
+        units[i].probes[0]
+            .chains
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hops(1), ["SG", "US"]);
+    assert_eq!(hops(2), ["HK"]);
+    assert_eq!(hops(3), ["US"]);
+    Ok(())
 }

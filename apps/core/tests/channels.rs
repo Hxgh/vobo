@@ -625,6 +625,66 @@ async fn slow_sample_does_not_block_commands_or_commit_stale_results() -> Result
     job.abort();
     Ok(())
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_sample_does_not_postpone_due_residential_probe() -> Result<()> {
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::UnixListener,
+        time::{sleep, timeout},
+    };
+    use vobo_core::subscription::{Cache, CacheEntry};
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path())?;
+    let (mut c, mut nodes, _) = fixture();
+    c.subscriptions[0].update_interval_secs = 0;
+    c.residential_channels[0].transit = Transit::Direct;
+    nodes.truncate(1);
+    store.save(
+        CACHE,
+        &Cache::from([(
+            "s".into(),
+            CacheEntry {
+                nodes,
+                ..Default::default()
+            },
+        )]),
+    )?;
+    let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+    core.apply(c).await?;
+    core.start().await?;
+    let mut controller = |id: &str| -> Result<UnixListener> {
+        let yaml: Value = serde_yaml_ng::from_str(&core.engine_mut().active[id])?;
+        Ok(UnixListener::bind(
+            yaml["external-controller-unix"].as_str().unwrap(),
+        )?)
+    };
+    let default = controller("default")?;
+    let residential = controller("r")?;
+    let observe = async {
+        let (mut delay, _) = default.accept().await?;
+        let mut line = String::new();
+        BufReader::new(&mut delay).read_line(&mut line).await?;
+        assert!(line.starts_with("GET /proxies/n1/delay?"));
+        sleep(Duration::from_secs(1)).await;
+        // Keep both requests unanswered: the sample is still pending and
+        // the private probe group must not advance to a real HTTPS request.
+        let (mut probe, _) = residential.accept().await?;
+        line.clear();
+        BufReader::new(&mut probe).read_line(&mut line).await?;
+        assert!(line.starts_with("PUT /proxies/probe%2Dr "));
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = core.tick(false) => {
+            result?;
+            bail!("sample completed without a controller response");
+        }
+        result = timeout(Duration::from_secs(4), observe) => result??,
+    }
+    assert!(core.status().residential_channels[0].locked);
+    core.stop()
+}
 #[test]
 fn acl_is_per_process_and_validated() -> Result<()> {
     let (mut c, n, s) = fixture();

@@ -282,6 +282,7 @@ pub struct SelectionPolicy {
     pub degrade_confirm_count: u32,
     pub min_dwell_secs: u64,
     pub circuit_breaker_base_secs: u64,
+    /// Base cadence for candidate sampling, not the residential exit IP check.
     #[serde(default = "default_sample_interval")]
     pub sample_interval_secs: u64,
     #[serde(default)]
@@ -298,7 +299,7 @@ fn default_sample_interval() -> u64 {
 impl Default for SelectionPolicy {
     fn default() -> Self {
         Self {
-            latency_thresholds_ms: vec![600, 900, 1500],
+            latency_thresholds_ms: vec![300, 600, 1200],
             degrade_confirm_count: 2,
             min_dwell_secs: 300,
             circuit_breaker_base_secs: 120,

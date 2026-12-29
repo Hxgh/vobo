@@ -6,8 +6,8 @@ import {
   createDefaultChannelCard,
   createResidentialList,
 } from "./channel-views.js";
-import { createNodesView } from "./node-views.js";
-import { createRulesView, openRuleEditor } from "./rule-views.js";
+import { createNodesView, formatDwell } from "./node-views.js";
+import { createRulesView, formatRelativeTime, openRuleEditor } from "./rule-views.js";
 import { diagnostics } from "./diagnostics.js";
 import { subscriptions, openSubscriptionEditor, residential, listenerFields } from "./editors.js";
 import { attachQrImport } from "./qr.js";
@@ -33,7 +33,7 @@ export const VOBO_DEFAULTS = {
   auto_fallback_subscriptions: true,
   empty_region_policy: "fallback_all",
   refresh_route: "proxy_first",
-  latency_thresholds_ms: [600, 900, 1500],
+  latency_thresholds_ms: [300, 600, 1200],
   sample_interval_secs: 60,
   degrade_confirm_count: 2,
   min_dwell_secs: 300,
@@ -905,16 +905,27 @@ export async function createWorkspace({
     const lockedLive = coreStopped
       ? []
       : liveRes.filter((ch) => ch.locked && (!isSingleVpn || ch.id === activeResId));
+    const liveById = new Map(liveRes.map((ch) => [ch.id, ch]));
+    const exitById = new Map();
+    const ruleCounts = new Map();
+    if (activeTab === "overview" && cfgRes.length) {
+      for (const exit of config.exits ?? []) {
+        if (!exitById.has(exit.id)) exitById.set(exit.id, exit);
+      }
+      for (const rule of rulesList) {
+        const id = rule.target?.residential;
+        if (rule.enabled && id) ruleCounts.set(id, (ruleCounts.get(id) ?? 0) + 1);
+      }
+    }
     const resChannels = cfgRes.map((c) => {
-      const live = liveRes.find((s) => s.id === c.id);
-      const exitDef = (config.exits ?? []).find((e) => e.id === c.exit_id);
-      const ruleCount = rulesList.filter((r) => r.enabled && r.target?.residential === c.id).length;
+      const live = liveById.get(c.id);
+      const exitDef = exitById.get(c.exit_id);
       const isActiveRes = isSingleVpn && activeResId === c.id;
       const ch = {
         ...c,
         ...live,
         expected_ip: exitDef?.expected_ip ?? null,
-        ruleCount,
+        ruleCount: ruleCounts.get(c.id) ?? 0,
         pending: isSwitching || Boolean(live?.pending),
         enabled: isSingleVpn ? isActiveRes : Boolean(c.enabled),
         running: isSingleVpn
@@ -924,7 +935,9 @@ export async function createWorkspace({
           ? isActiveRes && Boolean(live?.locked)
           : !coreStopped && Boolean(c.enabled && live?.locked),
       };
-      ch.steps = routeSteps(t, ch, lockedLive.length === 1 ? status.diagnostic : null);
+      if (activeTab === "overview") {
+        ch.steps = routeSteps(t, ch, lockedLive.length === 1 ? status.diagnostic : null);
+      }
       return ch;
     });
     const failedEnabledCount = resChannels.filter((c) => {
@@ -1094,7 +1107,35 @@ export async function createWorkspace({
     }
   }
 
+  function isDwellTick(next) {
+    // Only compare the small status snapshots, never the config or node lists.
+    // A new sample can change individual rows without changing the region minima.
+    const dwell = next?.default_channel?.dwell_remaining_secs;
+    if (!config || !status || !Number.isFinite(dwell) || next.sample_revision == null ||
+        status.sample_revision !== next.sample_revision ||
+        status.default_channel?.dwell_remaining_secs === dwell) return false;
+    const channel = { ...status.default_channel, dwell_remaining_secs: dwell };
+    return JSON.stringify({ ...status, default_channel: channel }) === JSON.stringify(next);
+  }
+
   function accept(next) {
+    if (isDwellTick(next)) {
+      status = next;
+      if (activeTab === "rules") {
+        const age = content.querySelector(".builtin-age");
+        if (age) age.textContent = formatRelativeTime(t, status.rules_updated_at);
+      } else {
+        const label = content.querySelector(".dwell-remaining");
+        if (label) {
+          const prefix = activeTab === "overview" ? t("dwell_label") + " " : "";
+          label.textContent = prefix + formatDwell(t, next.default_channel.dwell_remaining_secs);
+        }
+        if (activeTab === "nodes" && !nodesLoading && (!nodesLoadedOnce || next.default_channel.cooldown_count)) {
+          void loadNodes();
+        }
+      }
+      return;
+    }
     if (status && next?.state !== status?.state) {
       if (next?.state === "running") {
         events.unshift({
@@ -1117,9 +1158,10 @@ export async function createWorkspace({
       });
       events.splice(80);
     }
+    const newSamples = status?.sample_revision !== next?.sample_revision;
     status = next;
     render({ defer: true });
-    if (activeTab === "nodes" && !nodesLoading) void loadNodes();
+    if (activeTab === "nodes" && (newSamples || !nodesLoading)) void loadNodes();
   }
 
   offs.push(await transport.onStatus(accept));
@@ -1128,6 +1170,7 @@ export async function createWorkspace({
       await transport.onConfig((next) => {
         config = next;
         render({ defer: true });
+        if (activeTab === "nodes") void loadNodes();
       }),
     );
   const [initial, snapshot] = await Promise.all([transport.getConfig(), transport.getStatus()]);
