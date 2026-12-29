@@ -35,6 +35,7 @@ enum SampleBand {
     Current,
     Candidates,
     Full,
+    Recovery,
 }
 
 pub struct VoboCore<E: EngineAdapter = SubprocessEngine> {
@@ -54,6 +55,8 @@ pub struct VoboCore<E: EngineAdapter = SubprocessEngine> {
     next_sample: u64,
     next_candidates: u64,
     next_full: u64,
+    next_recovery: u64,
+    recovery_offset: usize,
     sample_revision: u64,
     last_timers: (u64, usize),
     started: bool,
@@ -141,6 +144,8 @@ impl<E: EngineAdapter> VoboCore<E> {
             next_sample: 0,
             next_candidates: 0,
             next_full: 0,
+            next_recovery: 0,
+            recovery_offset: 0,
             sample_revision: 0,
             last_timers: (0, 0),
             started: false,
@@ -446,16 +451,17 @@ impl<E: EngineAdapter> VoboCore<E> {
             .log("info", &format!("Connected VPN exit: {label}"));
         Ok(())
     }
-    /// Immediately locks an active residential VPN channel to REJECT before re-verification
-    /// across physical network transitions (Wi-Fi <-> Cellular).
-    pub async fn lock_residential_on_network_change(&mut self) {
+    /// Discard measurements from the old network, including in default VPN mode.
+    pub async fn on_network_change(&mut self) {
         if !self.started || self.compiler.topology != Topology::SingleInstance {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
+        self.force = true;
+        self.next_sample = 0;
         let Some(VpnExit::Residential(id)) = self.mobile_target.clone() else {
             return;
         };
-        self.generation = self.generation.wrapping_add(1);
         self.checks.clear();
         if let Some(u) = self.units.iter().find(|u| u.id == "default") {
             let _ = Controller::from(u)
@@ -466,8 +472,6 @@ impl<E: EngineAdapter> VoboCore<E> {
             ch.locked = true;
             ch.locked_reason = None;
         }
-        self.force = true;
-        self.next_sample = 0;
         self.notify(vec![]);
     }
     pub async fn start(&mut self) -> Result<()> {
@@ -1076,6 +1080,9 @@ impl<E: EngineAdapter> VoboCore<E> {
     }
 
     fn advance_sampling(&mut self, now: u64, band: SampleBand) {
+        if band == SampleBand::Recovery {
+            return;
+        }
         let base = self.active.config.policy.sample_interval_secs.max(10);
         if band == SampleBand::Full {
             self.next_full = now.saturating_add(base.saturating_mul(5));
@@ -1089,7 +1096,7 @@ impl<E: EngineAdapter> VoboCore<E> {
             .min(self.next_full);
     }
 
-    fn sample_names(&self, now: u64, band: SampleBand) -> Vec<String> {
+    fn sample_names(&self, now: u64, band: SampleBand, force: bool) -> Vec<String> {
         let eff = self.effective_config(&self.active.config);
         let nodes = &self.active.nodes;
         let mut current = BTreeSet::new();
@@ -1131,7 +1138,7 @@ impl<E: EngineAdapter> VoboCore<E> {
                 transit.is_some() || band != SampleBand::Full,
             );
             for n in &candidates {
-                if self.selector.ready(&n.id, now)
+                if (force || self.selector.ready(&n.id, now))
                     && (band == SampleBand::Full
                         || preferred.contains(&n.id)
                         || (band == SampleBand::Candidates
@@ -1158,6 +1165,68 @@ impl<E: EngineAdapter> VoboCore<E> {
         names.extend(ids.into_iter().cloned());
         names
     }
+
+    // A shared outage can put an entire pool into cooldown. Probe a rotating
+    // subset without lifting the breaker: only a fresh success in choose() can.
+    fn sample_plan(&mut self, now: u64, force: bool) -> Option<(SampleBand, Vec<String>)> {
+        const BATCH: usize = 5;
+        let band = self.sample_band(now, force);
+        let mut names = band.map_or_else(Vec::new, |b| self.sample_names(now, b, force));
+        if !force && now < self.next_recovery {
+            return band.map(|b| (b, names));
+        }
+        self.next_recovery = now.saturating_add(10);
+        if force {
+            return Some((SampleBand::Full, names));
+        }
+        let mut extra = self.recovery_candidates(now, BATCH);
+        if !extra.is_empty() {
+            for id in &names {
+                extra.remove(id);
+            }
+            names.extend(extra.into_iter().cloned());
+            self.recovery_offset = self.recovery_offset.wrapping_add(BATCH);
+        }
+        match band {
+            Some(b) => Some((b, names)),
+            None if !names.is_empty() => Some((SampleBand::Recovery, names)),
+            None => None,
+        }
+    }
+
+    fn recovery_candidates(&self, now: u64, batch: usize) -> BTreeSet<&String> {
+        let mut pools = BTreeSet::new();
+        let c = &self.active.config;
+        if self.default_enabled()
+            && c.default_channel.mode != Mode::Direct
+            && self.status.default_channel.locked
+        {
+            pools.insert(None);
+        }
+        // An empty probe group cannot heal via the independent exit checks.
+        for probe in self.units.iter().flat_map(|u| &u.probes) {
+            if probe.chains.is_empty()
+                && let Some(ch) = c.residential_channels.iter().find(|ch| ch.id == probe.id)
+            {
+                pools.insert(Some(&ch.transit));
+            }
+        }
+        let mut extra = BTreeSet::new();
+        for transit in pools {
+            let mut candidates = pool(c, &self.active.nodes, transit, true);
+            candidates.retain(|n| {
+                !self.selector.ready(&n.id, now) || !self.active.samples.contains_key(&n.id)
+            });
+            if candidates.is_empty() {
+                continue;
+            }
+            let start = self.recovery_offset % candidates.len();
+            candidates.rotate_left(start);
+            extra.extend(candidates.into_iter().take(batch).map(|n| &n.id));
+        }
+        extra
+    }
+
     // If the current node fails or slips a tier, verify alternatives in this
     // same round. Never promote a node on the strength of a five-minute-old delay.
     fn backups(&self, now: u64, band: SampleBand, fresh: &Samples) -> Vec<String> {
@@ -1213,7 +1282,10 @@ impl<E: EngineAdapter> VoboCore<E> {
             self.selector
                 .record(id, samples.contains_key(id), now, &c.policy);
         }
-        if self.default_enabled() {
+        // A residential-only recovery batch has no sample for a healthy default.
+        if self.default_enabled()
+            && (band != SampleBand::Recovery || self.status.default_channel.locked)
+        {
             let ranked = self
                 .selector
                 .rank(pool(c, nodes, None, true), &samples, &c.policy, now);
@@ -1519,13 +1591,13 @@ impl<E: EngineAdapter> VoboCore<E> {
             }
             let force = std::mem::take(&mut this.force) || force;
             let (issues, dead) = this.supervise(started).await?;
-            let plan = if let Some(band) = this.sample_band(started, force)
-                && !dead.contains("default")
+            let plan = if !dead.contains("default")
+                && let Some((band, batch)) = this.sample_plan(started, force)
             {
                 this.units
                     .iter()
                     .find(|u| u.id == "default")
-                    .map(|u| (Controller::from(u), band, this.sample_names(started, band)))
+                    .map(|u| (Controller::from(u), band, batch))
             } else {
                 None
             };
@@ -2551,13 +2623,13 @@ mod tests {
         core.active.samples.remove("n6");
         core.selector
             .record("n6", false, 0, &core.active.config.policy);
-        assert_eq!(core.sample_names(30, Current), ["n7"]);
+        assert_eq!(core.sample_names(30, Current, false), ["n7"]);
         assert_eq!(
-            core.sample_names(60, Candidates),
+            core.sample_names(60, Candidates, false),
             ["n7", "n1", "n2", "n3", "n4", "n5"]
         );
-        assert_eq!(core.sample_names(120, Candidates).len(), 7);
-        assert_eq!(core.sample_names(300, Full).len(), 9);
+        assert_eq!(core.sample_names(120, Candidates, false).len(), 7);
+        assert_eq!(core.sample_names(300, Full, false).len(), 9);
         let ch = ResidentialChannelConfig {
             id: "home".into(),
             enabled: true,
@@ -2581,15 +2653,46 @@ mod tests {
             current_node: Some("n9".into()),
             ..Default::default()
         });
-        assert_eq!(core.sample_names(130, Current), ["n7", "n9"]);
-        assert_eq!(core.sample_names(180, Candidates).len(), 9);
+        assert_eq!(core.sample_names(130, Current, false), ["n7", "n9"]);
+        assert_eq!(core.sample_names(180, Candidates, false).len(), 9);
         core.compiler.topology = Topology::SingleInstance;
         core.mobile_target = Some(VpnExit::Residential("home".into()));
-        assert_eq!(core.sample_names(210, Current), ["n9"]);
-        assert_eq!(core.sample_names(240, Candidates), ["n9", "n8"]);
-        assert_eq!(core.sample_names(300, Full), ["n9", "n8"]);
+        assert_eq!(core.sample_names(210, Current, false), ["n9"]);
+        assert_eq!(core.sample_names(240, Candidates, false), ["n9", "n8"]);
+        assert_eq!(core.sample_names(300, Full, false), ["n9", "n8"]);
         core.active.config.residential_channels[0].transit = Transit::Direct;
-        assert!(core.sample_names(360, Candidates).is_empty());
+        assert!(core.sample_names(360, Candidates, false).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_rotates_within_the_allowed_pool_and_respects_deadlines() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        core.active = sampling_snapshot();
+        let cfg = &mut core.active.config;
+        cfg.default_channel.selected_regions = vec!["HK".into()];
+        cfg.default_channel.empty_region_policy = EmptyRegionPolicy::StrictLock;
+        cfg.policy.sample_interval_secs = 3600;
+        for n in &core.active.nodes[..7] {
+            core.selector.record(&n.id, false, 0, &cfg.policy);
+            core.active.samples.remove(&n.id);
+        }
+        core.advance_sampling(0, Full);
+        let (band, first) = core.sample_plan(10, false).unwrap();
+        assert_eq!(band, SampleBand::Recovery);
+        assert_eq!(first, ["n1", "n2", "n3", "n4", "n5"]);
+        assert!(core.sample_plan(19, false).is_none());
+        let (_, second) = core.sample_plan(20, false).unwrap();
+        assert_eq!(second, ["n1", "n2", "n3", "n6", "n7"]);
+        // The breaker can expire well before a custom candidate interval.
+        assert_eq!(core.sample_plan(121, false).unwrap().1.len(), 5);
+        core.active.config.default_channel.selected_regions = vec!["SG".into()];
+        assert!(core.sample_plan(131, false).is_none());
+        core.active.config.default_channel.selected_regions.clear();
+        core.active.config.default_channel.mode = Mode::Direct;
+        assert!(core.sample_plan(141, false).is_none());
         Ok(())
     }
 
@@ -2666,7 +2769,7 @@ mod tests {
         let round = async {
             let band = core.sample_band(now(), false).unwrap();
             assert_eq!(band, Current);
-            let batch = core.sample_names(now(), band);
+            let batch = core.sample_names(now(), band, false);
             let generation = core.generation;
             let (names, fresh) = VoboCore::<MockEngine>::sample_round(
                 &Mutex::new(&mut core),
@@ -2696,6 +2799,82 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn outage_recovers_before_cooldown_without_restarting() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        let mut snap = sampling_snapshot();
+        snap.config.subscriptions[0].update_interval_secs = 0;
+        snap.config.policy.sample_interval_secs = 3600;
+        core.publish(snap).await?;
+        core.selector.set_current("n1".into(), now());
+        core.engine.events.clear();
+        let socket = tokio::net::UnixListener::bind(&core.units[0].endpoint)?;
+        let mut selections = vec![];
+        let mut online = false;
+        let server = async {
+            loop {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /proxies/") {
+                    if online {
+                        r#"{"delay":20}"#
+                    } else {
+                        r#"{"delay":0}"#
+                    }
+                } else if req.starts_with("PUT /proxies/default ") {
+                    let (_, json) = req.split_once("\r\n\r\n").unwrap();
+                    let selection: serde_json::Value = serde_json::from_str(json).unwrap();
+                    selections.push(selection["name"].as_str().unwrap().to_owned());
+                    online = true;
+                    "{}"
+                } else {
+                    r#"{"connections":[]}"#
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let rounds = async {
+            core.tick(false).await?;
+            assert!(core.status.default_channel.locked);
+            assert_eq!(core.selector.cooldown_count(now()), 9);
+            assert!(core.active.samples.is_empty());
+            let normal_due = core.next_sample;
+            core.next_recovery = 0;
+            core.tick(false).await?;
+            assert!(!core.status.default_channel.locked);
+            assert_eq!(core.selector.cooldown_count(now()), 4);
+            assert_eq!(core.next_sample, normal_due);
+            assert_eq!(core.status.state, RunState::Running);
+            core.execute(CoreCommand::Check).await?;
+            core.tick(false).await?;
+            assert!(!core.status.default_channel.locked);
+            assert_eq!(core.selector.cooldown_count(now()), 0);
+            assert!(core.engine.events.is_empty());
+            core.stop()
+        };
+        tokio::select! {
+            result = rounds => result?,
+            _ = server => unreachable!(),
+        }
+        assert_eq!(selections, ["REJECT", "n1", "n1"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn idle_cycles_only_notify_for_status_or_timer_changes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = Store::new(tmp.path())?;
@@ -2722,6 +2901,76 @@ mod tests {
         assert!(!events.has_changed()?);
         core.stop()?;
         assert!(events.has_changed()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transit_recovery_keeps_exit_locked_and_healthy_default_untouched() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+        let mut snap = sampling_snapshot();
+        snap.config.default_channel.selected_regions = vec!["HK".into()];
+        snap.config.exits.push(ResidentialExit {
+            id: "x".into(),
+            server: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        });
+        snap.config
+            .residential_channels
+            .push(ResidentialChannelConfig {
+                id: "home".into(),
+                exit_id: "x".into(),
+                enabled: true,
+                transit: Transit::SelectedSubscriptions {
+                    subscription_ids: vec!["s".into()],
+                    regions: vec!["JP".into()],
+                },
+                ..Default::default()
+            });
+        for id in ["n8", "n9"] {
+            core.selector.record(id, false, 0, &snap.config.policy);
+            snap.samples.remove(id);
+        }
+        core.publish(snap).await?;
+        core.selector.set_current("n1".into(), 0);
+        core.status.default_channel.current_node = Some("n1".into());
+        core.status.default_channel.locked = false;
+        core.advance_sampling(0, Full);
+        let (band, names) = core.sample_plan(10, false).unwrap();
+        assert_eq!(band, SampleBand::Recovery);
+        assert_eq!(names, ["n8", "n9"]);
+        let ctrl = Controller::from(&core.units[0]);
+        core.choose(&ctrl, 10, names, Samples::from([("n9".into(), 30)]), band)
+            .await?;
+        assert_eq!(core.selector.cooldown_remaining("n8", 10), 110);
+        assert!(core.selector.ready("n9", 10));
+        assert_eq!(core.selector.current.as_deref(), Some("n1"));
+        assert!(!core.status.default_channel.locked);
+        assert_eq!(core.units[1].probes[0].chains.len(), 1);
+        assert!(core.status.residential_channels[0].locked);
+        assert!(core.sample_plan(20, false).is_none());
+        core.stop()
+    }
+
+    #[tokio::test]
+    async fn network_change_invalidates_old_vpn_samples_and_rechecks_cooling_nodes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path())?;
+        let mut core = VoboCore::new(store, MockEngine::default(), Topology::SingleInstance)?;
+        core.active = sampling_snapshot();
+        core.mobile_target = Some(VpnExit::Default);
+        core.started = true;
+        core.advance_sampling(0, Full);
+        core.selector
+            .record("n1", false, 0, &core.active.config.policy);
+        let generation = core.generation;
+        core.on_network_change().await;
+        assert_ne!(generation, core.generation);
+        assert!(core.force);
+        assert_eq!(core.sample_plan(1, core.force).unwrap().1.len(), 9);
+        assert!(!core.selector.ready("n1", 1));
         Ok(())
     }
 

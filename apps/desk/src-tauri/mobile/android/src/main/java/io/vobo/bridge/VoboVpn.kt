@@ -60,9 +60,11 @@ class VoboVpn : VpnService() {
     val shuttingDown: Boolean get() = stopping
 
     private val flushTask = Runnable {
-        val net = activeNetwork
-        updateUnderlying(net)
-        if (initialized && engaged) {
+        val gen = generation.get()
+        // Serialize with native requests, including a VPN start still in progress.
+        worker.execute {
+            if (gen != generation.get() || current !== this || !initialized || !engaged) return@execute
+            updateUnderlying(activeNetwork)
             runCatching { nativeNetworkChanged() }
         }
     }

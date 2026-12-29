@@ -392,17 +392,15 @@ extern "system" fn Java_io_vobo_bridge_VoboTile_nativeCanResume(
 }
 #[unsafe(no_mangle)]
 extern "system" fn Java_io_vobo_bridge_VoboVpn_nativeNetworkChanged(_: JNIEnv, _: JObject) {
-    if let Ok(guard) = HOST.try_lock()
+    if let Ok(guard) = HOST.lock()
         && let Some(host) = guard.as_ref()
     {
-        let core = host.core.clone();
-        host.rt.spawn(async move {
-            let mut guard = core.lock().await;
+        host.rt.block_on(async {
+            let mut guard = host.core.lock().await;
             if guard.engine_mut().running {
                 // SAFETY: library remains pinned while Host is alive.
                 unsafe { (guard.engine_mut().api.flush)() };
-                guard.lock_residential_on_network_change().await;
-                let _ = guard.execute(CoreCommand::Check).await;
+                guard.on_network_change().await;
             }
         });
     }
