@@ -138,44 +138,12 @@ fn rasterize(visual: TrayState, size: usize, rgb: [u8; 3], light_ink: bool) -> V
     rgba
 }
 
-#[cfg(windows)]
-fn windows_size() -> usize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
-    // SAFETY: GetSystemMetrics has no preconditions.
-    let raw = unsafe { GetSystemMetrics(SM_CXSMICON) };
-    if raw <= 0 { 32 } else { (raw as usize).clamp(16, 64) }
-}
-
-#[cfg(windows)]
-fn windows_light_taskbar() -> bool {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
-        .encode_utf16()
-        .collect();
-    let value: Vec<u16> = "SystemUsesLightTheme\0".encode_utf16().collect();
-    let mut data: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: key/value are NUL-terminated UTF-16 buffers; data/size match RRF_RT_REG_DWORD.
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut data as *mut u32).cast(),
-            &mut size,
-        )
-    };
-    err == 0 && data != 0
-}
-
 pub fn render(visual: TrayState) -> Image<'static> {
     #[cfg(windows)]
     let (size, rgb, light_ink) = {
-        let light = windows_light_taskbar();
-        let rgb = if light { [17, 21, 19] } else { [248, 250, 252] };
-        (windows_size(), rgb, !light)
+        let light = crate::kit::windows::taskbar_is_light();
+        let rgb = if light { [17, 19, 21] } else { [248, 250, 252] };
+        (crate::kit::windows::tray_icon_size(), rgb, !light)
     };
     #[cfg(not(windows))]
     let (size, rgb, light_ink) = (36usize, [0u8, 0, 0], false);

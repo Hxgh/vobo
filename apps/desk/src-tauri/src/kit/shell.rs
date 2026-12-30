@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 use tauri::image::Image;
-use tauri::menu::{MenuBuilder, MenuItem};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemKind, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 
@@ -45,6 +45,46 @@ pub struct WindowSizeSnapshot {
     pub is_default: bool,
 }
 
+/// Custom IDs are handled by the host's menu listener; "show" and "quit" are reserved.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayEntry {
+    Item {
+        id: String,
+        label: String,
+        enabled: bool,
+    },
+    Submenu {
+        id: String,
+        label: String,
+        items: Vec<TrayEntry>,
+    },
+    Separator,
+}
+
+impl TrayEntry {
+    fn build(&self, app: &AppHandle) -> tauri::Result<MenuItemKind<tauri::Wry>> {
+        Ok(match self {
+            Self::Item { id, label, enabled } => MenuItemKind::MenuItem(MenuItem::with_id(
+                app,
+                id.as_str(),
+                label,
+                *enabled,
+                None::<&str>,
+            )?),
+            Self::Submenu { id, label, items } => {
+                let mut submenu = SubmenuBuilder::with_id(app, id.as_str(), label);
+                for item in items {
+                    submenu = submenu.item(&item.build(app)?);
+                }
+                MenuItemKind::Submenu(submenu.build()?)
+            }
+            Self::Separator => MenuItemKind::Predefined(PredefinedMenuItem::separator(app)?),
+        })
+    }
+}
+
+#[derive(Clone)]
 struct TrayItems {
     show: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
@@ -60,7 +100,11 @@ pub struct ShellState {
     compact_header: AtomicBool,
     bounds_path: PathBuf,
     bounds: Mutex<WindowBounds>,
-    tray_items: Mutex<Option<TrayItems>>,
+    tray_items: Arc<Mutex<Option<TrayItems>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    tray_template: Mutex<Option<(Vec<u8>, u32, u32)>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    tray_watcher_started: AtomicBool,
 }
 
 impl ShellState {
@@ -90,7 +134,9 @@ impl ShellState {
             compact_header: AtomicBool::new(false),
             bounds_path,
             bounds: Mutex::new(initial),
-            tray_items: Mutex::new(None),
+            tray_items: Arc::new(Mutex::new(None)),
+            tray_template: Mutex::new(None),
+            tray_watcher_started: AtomicBool::new(false),
         })
     }
 
@@ -179,10 +225,29 @@ impl ShellState {
             });
         }
 
+        #[cfg(windows)]
+        let (tray_icon, used_template) = if windows::is_monochrome_black_rgba(icon.rgba()) {
+            let raw = (icon.rgba().to_vec(), icon.width(), icon.height());
+            let sz = windows::tray_icon_size();
+            let tinted =
+                windows::tint_tray_template(&raw.0, raw.1, raw.2, windows::taskbar_is_light(), sz);
+            if let Ok(mut tpl) = self.tray_template.lock() {
+                *tpl = Some(raw);
+            }
+            (Image::new_owned(tinted, sz as u32, sz as u32), true)
+        } else {
+            if let Ok(mut tpl) = self.tray_template.lock() {
+                *tpl = None;
+            }
+            (icon, false)
+        };
+        #[cfg(not(windows))]
+        let tray_icon = icon;
+
         let me_menu = Arc::clone(self);
         let me_click = Arc::clone(self);
         TrayIconBuilder::with_id(self.cfg.tray_id)
-            .icon(icon)
+            .icon(tray_icon)
             .icon_as_template(cfg!(target_os = "macos"))
             .tooltip(self.cfg.tooltip)
             .menu(&menu)
@@ -207,6 +272,37 @@ impl ShellState {
                 }
             })
             .build(app)?;
+
+        #[cfg(windows)]
+        if used_template && !self.tray_watcher_started.swap(true, Ordering::SeqCst) {
+            let weak = Arc::downgrade(self);
+            let app_h = app.clone();
+            windows::watch_taskbar_theme(move || {
+                let Some(me) = weak.upgrade() else {
+                    return;
+                };
+                if !me.tray_enabled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let tpl = me
+                    .tray_template
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some((bytes, w, h)) = tpl else {
+                    return;
+                };
+                let tray_id = me.cfg.tray_id;
+                let sz = windows::tray_icon_size();
+                let tinted =
+                    windows::tint_tray_template(&bytes, w, h, windows::taskbar_is_light(), sz);
+                let _ = me.run_main(&app_h, move |a| {
+                    if let Some(tray) = a.tray_by_id(tray_id) {
+                        let _ = tray.set_icon(Some(Image::new_owned(tinted, sz as u32, sz as u32)));
+                    }
+                });
+            });
+        }
         Ok(())
     }
 
@@ -217,13 +313,43 @@ impl ShellState {
         quit_label: &str,
         tooltip: Option<&str>,
     ) {
-        if let Ok(Some(pair)) = self.tray_items.lock().as_deref() {
+        let items = self
+            .tray_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(pair) = items {
             let _ = pair.show.set_text(show_label);
             let _ = pair.quit.set_text(quit_label);
         }
         if let Some((tip, tray)) = tooltip.zip(app.tray_by_id(self.cfg.tray_id)) {
             let _ = tray.set_tooltip(Some(tip));
         }
+    }
+
+    /// Replace only the entries between "show" and the separator before "quit".
+    #[allow(dead_code)]
+    pub fn update_tray_extras(&self, app: &AppHandle, entries: &[TrayEntry]) -> tauri::Result<()> {
+        let tray_id = self.cfg.tray_id;
+        let items = Arc::clone(&self.tray_items);
+        let mut entries = entries.to_vec();
+        entries.push(TrayEntry::Separator);
+        entries.dedup_by(|a, b| matches!((a, b), (TrayEntry::Separator, TrayEntry::Separator)));
+        self.run_main(app, move |app| {
+            let Some(tray) = app.tray_by_id(tray_id) else {
+                return Ok(());
+            };
+            let pair = items.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(pair) = pair else {
+                return Ok(());
+            };
+            let mut menu = MenuBuilder::new(app).item(&pair.show);
+            for entry in entries {
+                menu = menu.item(&entry.build(app)?);
+            }
+            tray.set_menu(Some(menu.item(&pair.quit).build()?))
+        })
+        .unwrap_or(Ok(()))
     }
 
     pub fn current_size(&self) -> WindowSizeSnapshot {

@@ -304,6 +304,17 @@ fn setup(
     instance.attach_focus(move || {
         let _ = shell.open_or_focus(&handle);
     });
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        crate::kit::windows::watch_taskbar_theme(move || {
+            let h = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                let status = h.state::<Desk>().status.borrow().clone();
+                set_tray_icon(&h, crate::tray_icon::state(&status));
+            });
+        });
+    }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         if resume && let Err(e) = handle.state::<Desk>().execute(CoreCommand::Start).await {
