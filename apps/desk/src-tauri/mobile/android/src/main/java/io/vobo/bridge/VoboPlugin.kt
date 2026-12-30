@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Bundle
 import android.os.Handler
@@ -20,6 +21,7 @@ import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -33,6 +35,7 @@ class VoboPlugin(private val activity: Activity) : Plugin(activity) {
     private val main = Handler(Looper.getMainLooper())
     private var service: Messenger? = null
     private var bound = false
+    private var themeOverride = "system"
     private var serial = 0
     private val queued = ArrayList<Invoke>()
     private val awaiting = HashMap<Int, Invoke>()
@@ -61,7 +64,36 @@ class VoboPlugin(private val activity: Activity) : Plugin(activity) {
                 view.setPadding(safe.left, safe.top, safe.right, maxOf(safe.bottom, keyboard))
                 WindowInsetsCompat.CONSUMED
             }
+            onConfigurationChanged(activity.resources.configuration)
             ViewCompat.requestApplyInsets(root)
+        }
+    }
+
+    private fun applySystemBars(config: Configuration = activity.resources.configuration) {
+        val dark = when (themeOverride) {
+            "dark" -> true
+            "light" -> false
+            else -> config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        }
+        val root = activity.findViewById<View>(android.R.id.content)
+        root.setBackgroundColor(if (dark) 0xff090909.toInt() else 0xfffafafa.toInt())
+        WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        applySystemBars(newConfig)
+    }
+
+    @Command
+    fun setTheme(invoke: Invoke) {
+        main.post {
+            val mode = invoke.getArgs().optString("mode", "system")
+            themeOverride = if (mode == "dark" || mode == "light") mode else "system"
+            applySystemBars()
+            invoke.resolve(JSObject())
         }
     }
 

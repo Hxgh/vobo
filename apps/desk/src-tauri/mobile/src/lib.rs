@@ -41,3 +41,11 @@ pub async fn add_tile<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<String, S
         .map_err(|_| String::from("Quick tile unavailable"))?;
     Ok(reply["status"].as_str().unwrap_or("dismissed").to_string())
 }
+
+pub async fn set_theme<R: Runtime>(app: &tauri::AppHandle<R>, mode: &str) -> Result<(), String> {
+    app.state::<PluginHandle<R>>()
+        .run_mobile_plugin_async::<Value>("setTheme", json!({ "mode": mode }))
+        .await
+        .map(|_| ())
+        .map_err(|_| String::from("Theme unavailable"))
+}

@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-30
+
+### 修复与对齐
+- 同步 `kit::windows` 按任务栏所在屏 DPI 计算托盘尺寸（`GetDpiForWindow` + `GetSystemMetricsForDpi`），并统一空闲托盘浅底透明度为 `140`。
+- Android 端补齐 Edge-to-Edge 状态栏/导航栏明暗与背景色同步（`setTheme` 与 `onConfigurationChanged`），随应用主题和系统深浅色即时切换。
+- CI 与发布工作流统一固定 `tauri-kit@4800d36`，改用 `release-android.mjs --build-tools 36.1.0` 并移除 `dtolnay/rust-toolchain` 冗余 `toolchain` 输入警告。
+
 ## [0.1.6] - 2026-12-30
 
 ### 修复

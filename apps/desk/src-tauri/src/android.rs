@@ -49,6 +49,10 @@ fn decode_qr(width: u32, height: u32, luma: Vec<u8>) -> Result<String, String> {
     crate::qr::decode_luma(width, height, &luma)
 }
 #[tauri::command]
+async fn sync_android_theme(app: AppHandle, mode: String) -> Result<(), String> {
+    tauri_plugin_vobo::set_theme(&app, &mode).await
+}
+#[tauri::command]
 async fn move_to_back(app: AppHandle) -> Result<(), String> {
     tauri_plugin_vobo::background(&app).await
 }
@@ -73,7 +77,8 @@ pub fn run() {
             suggest_port,
             decode_qr,
             move_to_back,
-            add_quick_tile
+            add_quick_tile,
+            sync_android_theme
         ])
         .run(tauri::generate_context!())
         .expect("Android host");

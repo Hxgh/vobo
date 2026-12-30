@@ -54,7 +54,7 @@ fn branch_alphas(visual: TrayState, light_ink: bool) -> [u8; 2] {
     match visual {
         TrayState::Active => [255, 255],
         TrayState::Idle => {
-            let a = if light_ink { 132 } else { 122 };
+            let a = if light_ink { 132 } else { 140 };
             [a, a]
         }
         // Keep the primary trunk bright and dim the isolated branch on fault.
@@ -223,8 +223,8 @@ mod tests {
         assert_eq!(px(&active, 27, 27), 255);
         // Disconnect gap between primary diagonal and isolated branch stays transparent.
         assert_eq!(px(&active, 15, 21), 0);
-        assert_eq!(px(&idle, 8, 18), 122);
-        assert_eq!(px(&idle, 27, 27), 122);
+        assert_eq!(px(&idle, 8, 18), 140);
+        assert_eq!(px(&idle, 27, 27), 140);
         assert_eq!(px(&verifying, 8, 18), 255);
         assert_eq!(px(&verifying, 27, 27), 92);
         assert_eq!(px(&degraded, 8, 18), 255);

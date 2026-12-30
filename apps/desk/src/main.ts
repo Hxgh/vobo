@@ -30,6 +30,10 @@ async function boot() {
     void win.setTitle(document.title).catch(report);
     void invoke("set_locale", { locale: i18n.getLocale() }).catch(() => {});
   };
+  const isAndroid = /Android/i.test(navigator.userAgent);
+  const syncSystemBars = (mode: Preferences["theme"]) => {
+    if (isAndroid) void invoke("sync_android_theme", { mode }).catch(() => {});
+  };
   function apply(p: Preferences) {
     Object.assign(prefs, p);
     i18n.setLocale(p.language);
@@ -37,10 +41,14 @@ async function boot() {
     applyHeaderStyle(p.header);
     applyTheme(p.theme);
     void win.setTheme(p.theme === "system" ? null : p.theme).catch(report);
+    syncSystemBars(p.theme);
     syncLocale();
   }
   apply(prefs);
-  const offTheme = watchSystemTheme(() => applyTheme(prefs.theme));
+  const offTheme = watchSystemTheme(() => {
+    applyTheme(prefs.theme);
+    if (prefs.theme === "system") syncSystemBars("system");
+  });
   const main = el("main");
   const header = topbar(
     i18n.t,

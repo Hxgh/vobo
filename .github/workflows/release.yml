@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   meta:
-    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@ed0cc1d5120dc84f8a123c69e1486d5b749fb3b6
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@4800d36fb8d2c7c1cd5ffc19041b3f5ef2867503
     with:
       config_path: release.config.json
       tag: ${{ inputs.tag }}
@@ -70,7 +70,6 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -117,7 +116,6 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -219,7 +217,6 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -275,20 +272,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: Hxgh/tauri-kit
-          ref: ed0cc1d5120dc84f8a123c69e1486d5b749fb3b6
+          ref: 4800d36fb8d2c7c1cd5ffc19041b3f5ef2867503
           path: _tauri-kit
           persist-credentials: false
       - name: Verify APK identity, signature, manifest and 16 KB ZIP/ELF alignment
         if: steps.apk.outputs.signed == 'true'
         run: |
           mkdir android-meta
-          bt="$ANDROID_HOME/build-tools/36.1.0"
-          env -u ANDROID_HOME -u ANDROID_SDK_ROOT PATH="$bt:$PATH" \
-            node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
-              --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
-              --expected-package io.vobo.client \
-              --expected-cert-sha256 beb657ca66f47134d7eda5814f76c5afd11ff38ae434551a220636a26eed1b83 \
-              --require-native-libs --out android-meta/android-meta.json
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-android.mjs \
+            --apk "dist-release/${REPO}_${VERSION}_android-arm64.apk" \
+            --expected-package io.vobo.client \
+            --expected-cert-sha256 beb657ca66f47134d7eda5814f76c5afd11ff38ae434551a220636a26eed1b83 \
+            --build-tools 36.1.0 --require-native-libs --out android-meta/android-meta.json
       - name: Bundle GPL-3.0 corresponding upstream sources
         if: steps.apk.outputs.signed == 'true'
         env:
@@ -334,7 +329,7 @@ jobs:
   finalize:
     needs: [meta, check, desktop-windows, desktop-macos, mobile-android]
     if: needs.meta.outputs.publish_release == 'true'
-    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@ed0cc1d5120dc84f8a123c69e1486d5b749fb3b6
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@4800d36fb8d2c7c1cd5ffc19041b3f5ef2867503
     permissions:
       contents: write
       id-token: write
