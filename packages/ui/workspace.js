@@ -29,6 +29,8 @@ export const VOBO_DEFAULTS = {
   allow_lan: false,
   allowed_ips: [],
   auth: null,
+  take_system_proxy: true,
+  fallback_policy: "default_proxy",
   rule_update_interval_secs: 86400,
   auto_fallback_subscriptions: true,
   empty_region_policy: "fallback_all",
@@ -199,7 +201,20 @@ export async function createWorkspace({
   }
 
   const changeDefault = (patch) => run(() => commit((c) => Object.assign(c.default_channel, patch)));
-  const power = () => changeDefault({ enabled: !config.default_channel.enabled });
+  const toggleDefault = (next) =>
+    run(async () => {
+      const coreStopped = status?.state === "stopped";
+      if (next && coreStopped && config.default_channel.enabled && typeof transport.start === "function") {
+        await transport.start();
+        status = await transport.getStatus();
+        render();
+        return;
+      }
+      await commit((c) => {
+        c.default_channel.enabled = next;
+      });
+    });
+  const power = () => toggleDefault(status?.state === "stopped" || !config.default_channel.enabled);
 
   async function connectExit(target) {
     if (!config || !target) return;
@@ -242,6 +257,13 @@ export async function createWorkspace({
       return;
     }
     if (!isRunning && typeof transport.start === "function") {
+      const hasEnabled =
+        Boolean(config.default_channel?.enabled) ||
+        (config.residential_channels ?? []).some((r) => r.enabled);
+      if (!hasEnabled) {
+        await toggleDefault(true);
+        return;
+      }
       await run(async () => {
         await transport.start();
         status = await transport.getStatus();
@@ -323,6 +345,7 @@ export async function createWorkspace({
     const d = config.default_channel;
     const p = config.policy ?? {};
     let listen;
+    let accessMode = null;
     const m = modal(
       t,
       "open_network",
@@ -334,11 +357,14 @@ export async function createWorkspace({
         return commit((c) => {
           Object.assign(c.default_channel, {
             port: +port.value,
+            fallback_policy: fallbackPolicy.value,
             rule_update_interval_secs: interval.getValue(),
             ...net,
           });
-          if (systemProxy && (net.allow_lan || net.auth)) {
-            c.default_channel.take_system_proxy = false;
+          if (systemProxy) {
+            c.default_channel.take_system_proxy = net.auth
+              ? false
+              : accessMode.value === "system_proxy";
           }
           c.default_channel.empty_region_policy = emptyRegion.value;
           c.policy = {
@@ -389,6 +415,15 @@ export async function createWorkspace({
       ["proxy_first", t("proxy_first")],
       ["direct_first", t("direct_first")],
     ]);
+    const fallbackPolicy = select(
+      updateSec,
+      t("fallback_policy"),
+      d.fallback_policy ?? VOBO_DEFAULTS.fallback_policy,
+      [
+        ["default_proxy", t("fallback_proxy")],
+        ["direct", t("fallback_direct")],
+      ],
+    );
 
     const policySec = el("div", "editor-section");
     const tiers = field(policySec, t("latency_tiers_short"), (p.latency_thresholds_ms ?? VOBO_DEFAULTS.latency_thresholds_ms).join(", "));
@@ -455,6 +490,17 @@ export async function createWorkspace({
     foldBody.append(multRow, protoRow);
 
     const accessSec = el("div", "editor-section");
+    if (systemProxy) {
+      accessMode = select(
+        accessSec,
+        t("access_mode"),
+        d.take_system_proxy ? "system_proxy" : "port_only",
+        [
+          ["system_proxy", t("access_system_proxy")],
+          ["port_only", t("access_port_only")],
+        ],
+      );
+    }
     listen = listenerFields(accessSec, t, d);
 
     m.body.append(
@@ -465,6 +511,7 @@ export async function createWorkspace({
           port.value = String(VOBO_DEFAULTS.listen_port);
           interval.setValue(VOBO_DEFAULTS.rule_update_interval_secs);
           route.value = VOBO_DEFAULTS.refresh_route;
+          fallbackPolicy.value = VOBO_DEFAULTS.fallback_policy;
         }),
       ),
       wrapSection(
@@ -512,7 +559,7 @@ export async function createWorkspace({
     });
     if (qrWrap.childNodes.length) form.append(qrWrap);
     const port = isSingleVpn ? null : field(form, t("listen_port"), config.default_channel.port, "number");
-    const takeover = systemProxy ? toggle(form, t("takeover"), false) : () => false;
+    const takeover = systemProxy ? toggle(form, t("takeover"), true) : () => false;
     const submit = el("button", "button primary", t("connect"));
     form.append(submit);
     form.onsubmit = (e) => {
@@ -685,17 +732,22 @@ export async function createWorkspace({
       el("span", "statusbar-item", el("span", "state-dot " + dotState), el("span", "", t(runState))),
     );
     if (systemProxy) {
+      const wantsSp = Boolean(config?.default_channel?.take_system_proxy);
       const spOn =
         status?.system_proxy != null
           ? Boolean(status.system_proxy.active)
-          : Boolean(config?.default_channel?.take_system_proxy);
+          : false;
       left.append(
         el("span", "meta-sep statusbar-secondary"),
         el(
           "span",
           "statusbar-item statusbar-secondary",
-          el("span", "muted", t("system_proxy")),
-          el("span", "", spOn ? t("sys_proxy_on") : t("sys_proxy_off")),
+          ...(wantsSp
+            ? [
+                el("span", "muted", t("access_system_proxy")),
+                el("span", "", spOn ? t("sys_proxy_on") : t("sys_proxy_off")),
+              ]
+            : [el("span", "muted", t("access_port_only"))]),
         ),
       );
     }
@@ -817,7 +869,11 @@ export async function createWorkspace({
               ? activeRes.transit.selected_subscriptions?.regions ?? []
               : d.selected_regions ?? [],
         }
-      : { ...channel, locked: !coreStopped && Boolean(d.enabled && dLive.locked) };
+      : {
+          ...channel,
+          enabled: !coreStopped && Boolean(d.enabled),
+          locked: !coreStopped && Boolean(d.enabled && dLive.locked),
+        };
     const regionReadOnly = Boolean(
       activeRes && activeRes.transit && typeof activeRes.transit === "object",
     );
@@ -842,7 +898,7 @@ export async function createWorkspace({
       subscription: subProps,
       onToggle: isSingleVpn
         ? () => void (defaultEnabled ? stopVpn() : connectExit({ kind: "default" }))
-        : power,
+        : (_id, next) => void toggleDefault(next),
       onMode: (mode) => changeDefault({ mode }),
       onRegions: regionReadOnly ? undefined : (selected_regions) => changeDefault({ selected_regions }),
       onSystemProxy: (take_system_proxy) => changeDefault({ take_system_proxy }),
@@ -868,7 +924,16 @@ export async function createWorkspace({
       onToggle: isSingleVpn
         ? (id, next) => void (next ? connectExit({ kind: "residential", id }) : stopVpn())
         : (id, next) =>
-            run(() => commit((c) => (c.residential_channels.find((row) => row.id === id).enabled = next))),
+            run(async () => {
+              const existing = config.residential_channels.find((row) => row.id === id);
+              if (next && coreStopped && existing?.enabled && typeof transport.start === "function") {
+                await transport.start();
+                status = await transport.getStatus();
+                render();
+                return;
+              }
+              await commit((c) => (c.residential_channels.find((row) => row.id === id).enabled = next));
+            }),
       onNotify: notify,
       onVerify: () => void recheck(),
       onApprove: (ch) => {
@@ -927,7 +992,7 @@ export async function createWorkspace({
         expected_ip: exitDef?.expected_ip ?? null,
         ruleCount: ruleCounts.get(c.id) ?? 0,
         pending: isSwitching || Boolean(live?.pending),
-        enabled: isSingleVpn ? isActiveRes : Boolean(c.enabled),
+        enabled: isSingleVpn ? isActiveRes : !coreStopped && Boolean(c.enabled),
         running: isSingleVpn
           ? isActiveRes && Boolean(live?.running)
           : !coreStopped && Boolean(live?.running),
@@ -1047,6 +1112,9 @@ export async function createWorkspace({
           !rulesPaused && typeof transport.updateRules === "function"
             ? () => void updateRules()
             : undefined,
+        onFallbackPolicy: !rulesPaused
+          ? (fallback_policy) => changeDefault({ fallback_policy })
+          : undefined,
         onAddRule: () =>
           openRuleEditor({
             t,
@@ -1164,6 +1232,34 @@ export async function createWorkspace({
     if (activeTab === "nodes" && (newSamples || !nodesLoading)) void loadNodes();
   }
 
+  async function applyQuickRule(spec, flowId) {
+    let updated = false;
+    await commit((c) => {
+      const idx = c.rules.findIndex(
+        (r) =>
+          r.match_type === spec.match_type &&
+          String(r.pattern || "").trim().toLowerCase() === spec.pattern.toLowerCase(),
+      );
+      if (idx >= 0) {
+        updated = true;
+        c.rules[idx] = { ...c.rules[idx], enabled: true, target: spec.target };
+      } else {
+        c.rules.unshift({
+          id: uid(),
+          enabled: true,
+          match_type: spec.match_type,
+          pattern: spec.pattern,
+          target: spec.target,
+          remark: "",
+        });
+      }
+    });
+    if (flowId && typeof transport.closeFlow === "function") {
+      await transport.closeFlow(flowId).catch(() => {});
+    }
+    notify(t(updated ? "quick_rule_updated" : "quick_rule_saved"));
+  }
+
   offs.push(await transport.onStatus(accept));
   if (transport.onConfig)
     offs.push(
@@ -1186,7 +1282,7 @@ export async function createWorkspace({
     addSubscription: (onSaved) => openSubscriptionEditor(ctx(), null, onSaved),
     editSubscription: (source, onSaved) => openSubscriptionEditor(ctx(), source, onSaved),
     getConfig: () => (config ? structuredClone(config) : null),
-    diagnostics: () => diagnostics(t, transport, events, run, () => status),
+    diagnostics: () => diagnostics(t, transport, events, run, () => status, applyQuickRule),
     refreshLanguage() {
       content.replaceChildren();
       render();

@@ -349,3 +349,283 @@ async fn local_two_kernel_forwarding() -> Result<()> {
     upstream.stop("default")?;
     Ok(())
 }
+
+/// Real mihomo smart routing verification (offline, RFC 5737 only):
+/// - known !cn domain bypasses local DNS and reaches upstream proxy by domain name
+/// - unknown domain resolving to private/domestic IP routes DIRECT via geoip rules
+/// - unknown domain resolving to overseas IP falls through to MATCH,default by domain name
+/// - /connections exposes rule and rule_payload on FlowEntry
+#[tokio::test]
+async fn smart_unknown_domain_geoip_and_rule_reporting() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    let Some(binary) = std::env::var_os("MIHOMO_BIN") else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let rules_dir = tmp.path().join("rules");
+    std::fs::create_dir(&rules_dir)?;
+    let make_mrs = |name: &str, behavior: &str, lines: &[&str]| -> Result<()> {
+        let input = rules_dir.join(format!("{name}.txt"));
+        std::fs::write(&input, format!("{}\n", lines.join("\n")))?;
+        let file = rules_dir.join(format!("{name}.mrs"));
+        let mut cmd = std::process::Command::new(std::path::absolute(&binary)?);
+        cmd.env_clear().current_dir(&rules_dir);
+        #[cfg(not(windows))]
+        for key in ["HOME", "TMPDIR"] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                cmd.env(key, val);
+            }
+        }
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "USERPROFILE", "TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                cmd.env(key, val);
+            }
+        }
+        anyhow::ensure!(
+            cmd.args(["convert-ruleset", behavior, "text"])
+                .arg(&input)
+                .arg(&file)
+                .status()?
+                .success(),
+            "convert-ruleset failed for {name}"
+        );
+        Ok(())
+    };
+    make_mrs("geosite-private", "domain", &["localhost"])?;
+    make_mrs("geoip-private", "ipcidr", &["192.0.2.0/24"])?;
+    make_mrs("geosite-cn", "domain", &["known-cn.example"])?;
+    make_mrs("geosite-geolocation-!cn", "domain", &["known-overseas.example"])?;
+    make_mrs("geoip-cn", "ipcidr", &["127.0.0.0/8"])?;
+
+    // Tiny local UDP DNS responder returning RFC 5737 / loopback A records.
+    let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let dns_port = dns_sock.local_addr()?.port();
+    let dns_queries: Arc<Mutex<Vec<String>>> = Arc::default();
+    let dns_log = dns_queries.clone();
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+            if n < 17 {
+                continue;
+            }
+            let mut idx = 12usize;
+            let mut labels = vec![];
+            while idx < n && buf[idx] != 0 {
+                let len = buf[idx] as usize;
+                idx += 1;
+                if idx + len > n {
+                    break;
+                }
+                labels.push(String::from_utf8_lossy(&buf[idx..idx + len]).to_ascii_lowercase());
+                idx += len;
+            }
+            if idx + 5 > n {
+                continue;
+            }
+            let qname = labels.join(".");
+            let qtype = u16::from_be_bytes([buf[idx + 1], buf[idx + 2]]);
+            let qend = idx + 5;
+            dns_log.lock().unwrap().push(qname.clone());
+            let ip: Option<[u8; 4]> = match qname.as_str() {
+                "domestic.example" => Some([127, 0, 0, 1]),
+                "overseas.example" => Some([203, 0, 113, 10]),
+                "known-overseas.example" => Some([203, 0, 113, 20]),
+                _ => None,
+            };
+            let mut resp = Vec::with_capacity(n + 16);
+            resp.extend_from_slice(&buf[..2]);
+            if qtype == 1
+                && let Some(octets) = ip
+            {
+                resp.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                resp.extend_from_slice(&buf[12..qend]);
+                resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                resp.extend_from_slice(&octets);
+            } else {
+                resp.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+                resp.extend_from_slice(&buf[12..qend]);
+            }
+            let _ = dns_sock.send_to(&resp, peer).await;
+        }
+    });
+
+    // Tiny mock SOCKS5 upstream recording requested ATYP + target host.
+    let socks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let socks_port = socks_listener.local_addr()?.port();
+    let proxied: Arc<Mutex<Vec<(u8, String)>>> = Arc::default();
+    let proxied_log = proxied.clone();
+    let socks_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = socks_listener.accept().await {
+            let log = proxied_log.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 2];
+                if s.read_exact(&mut hdr).await.is_err() || hdr[0] != 5 {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if s.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                let _ = s.write_all(&[5, 0]).await;
+                let mut req = [0u8; 4];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let atyp = req[3];
+                let host = match atyp {
+                    3 => {
+                        let mut len = [0u8; 1];
+                        if s.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut name = vec![0u8; len[0] as usize];
+                        if s.read_exact(&mut name).await.is_err() {
+                            return;
+                        }
+                        String::from_utf8_lossy(&name).into_owned()
+                    }
+                    1 => {
+                        let mut addr = [0u8; 4];
+                        if s.read_exact(&mut addr).await.is_err() {
+                            return;
+                        }
+                        std::net::Ipv4Addr::from(addr).to_string()
+                    }
+                    _ => return,
+                };
+                let mut port_buf = [0u8; 2];
+                if s.read_exact(&mut port_buf).await.is_err() {
+                    return;
+                }
+                log.lock().unwrap().push((atyp, host));
+                let _ = s
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, port_buf[0], port_buf[1]])
+                    .await;
+                let mut hold = [0u8; 16];
+                let _ = tokio::time::timeout(Duration::from_secs(3), s.read(&mut hold)).await;
+            });
+        }
+    });
+
+    // Local TCP target so DIRECT connection to domestic.example (matched via geoip-cn) succeeds and stays tracked.
+    let direct_target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let direct_port = direct_target.local_addr()?.port();
+    let direct_task = tokio::spawn(async move {
+        let mut accepted = vec![];
+        while let Ok((s, _)) = direct_target.accept().await {
+            accepted.push(s);
+        }
+    });
+
+    let mix_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.default_channel.mode = Mode::Smart;
+    c.default_channel.fallback_policy = FallbackPolicy::DefaultProxy;
+    c.default_channel.port = mix_port;
+    c.subscriptions.push(SubscriptionSource {
+        id: "s".into(),
+        ..Default::default()
+    });
+    let node = ProxyNode {
+        id: "n1".into(),
+        subscription_id: "s".into(),
+        protocol: "socks5".into(),
+        name: "LocalProxy".into(),
+        params: serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": socks_port
+        }))?,
+        ..Default::default()
+    };
+
+    let mut comp = Compiler::new(tmp.path(), Topology::MultiProcess);
+    comp.set_rule_dir(rules_dir.clone());
+    let mut unit = comp
+        .compile(&c, std::slice::from_ref(&node), &Default::default())?
+        .remove(0);
+    // Validate the real desktop config first, then point dns.nameserver at our local mock DNS.
+    let mut engine = SubprocessEngine::new(&binary, tmp.path().join("run"));
+    engine.validate(&unit)?;
+    let mut cfg: serde_json::Value = serde_yaml_ng::from_str(&unit.yaml)?;
+    assert_eq!(cfg["dns"]["nameserver"], serde_json::json!(["system"]));
+    cfg["dns"]["nameserver"] = serde_json::json!([format!("127.0.0.1:{dns_port}")]);
+    unit.yaml = serde_yaml_ng::to_string(&cfg)?;
+    engine.validate(&unit)?;
+    engine.start(&unit)?;
+    confirm(&mut engine, &unit, Duration::from_secs(4)).await?;
+    let ctrl = Controller::from(&unit);
+    ctrl.select("default", "n1").await?;
+
+    let open_connect = async |host: &str, port: u16| -> Result<tokio::net::TcpStream> {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", mix_port)).await?;
+        s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes())
+            .await?;
+        let mut resp = [0u8; 128];
+        let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut resp)).await??;
+        anyhow::ensure!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+        s.write_all(b"ping").await?;
+        Ok(s)
+    };
+
+    let s1 = open_connect("known-overseas.example", 443).await?;
+    let s2 = open_connect("domestic.example", direct_port).await?;
+    let s3 = open_connect("overseas.example", 443).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let flows = loop {
+        let list = ctrl.connections().await?;
+        if list.len() >= 3 || tokio::time::Instant::now() >= deadline {
+            break list;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    drop((s1, s2, s3));
+
+    let find_flow = |host: &str| {
+        flows
+            .iter()
+            .find(|f| f.metadata.get("host").and_then(|v| v.as_str()) == Some(host))
+            .unwrap_or_else(|| panic!("missing flow for {host}: {flows:?}"))
+    };
+    let f_known = find_flow("known-overseas.example");
+    assert_eq!(f_known.rule, "RuleSet");
+    assert_eq!(f_known.rule_payload, "geosite-geolocation-!cn");
+    assert!(f_known.chains.iter().any(|c| c == "default"));
+
+    let f_cn = find_flow("domestic.example");
+    assert_eq!(f_cn.rule, "RuleSet");
+    assert_eq!(f_cn.rule_payload, "geoip-cn");
+    assert_eq!(f_cn.chains, vec!["DIRECT"]);
+
+    let f_overseas = find_flow("overseas.example");
+    assert_eq!(f_overseas.rule, "Match");
+    assert!(f_overseas.chains.iter().any(|c| c == "default"));
+
+    // Known !cn domain never triggered local DNS; both proxied domains reached upstream by domain name (ATYP=3).
+    assert!(
+        !dns_queries.lock().unwrap().iter().any(|q| q == "known-overseas.example"),
+        "known !cn domain must not query local DNS"
+    );
+    let seen_proxied = proxied.lock().unwrap().clone();
+    assert!(seen_proxied.contains(&(3, "known-overseas.example".into())));
+    assert!(seen_proxied.contains(&(3, "overseas.example".into())));
+    assert!(!seen_proxied.iter().any(|(_, h)| h == "domestic.example"));
+
+    engine.stop("default")?;
+
+    // Also validate Direct fallback compiles and passes mihomo -t cleanly.
+    c.default_channel.fallback_policy = FallbackPolicy::Direct;
+    let direct_unit = comp.compile(&c, &[node], &Default::default())?.remove(0);
+    engine.validate(&direct_unit)?;
+
+    dns_task.abort();
+    socks_task.abort();
+    direct_task.abort();
+    Ok(())
+}

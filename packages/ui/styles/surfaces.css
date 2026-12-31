@@ -664,10 +664,35 @@ dialog::backdrop {
   font-size: var(--fs-sm);
 }
 .col-flow-target { width: auto; }
-.col-flow-channel { width: 28%; }
-.col-flow-dl { width: 96px; }
-.col-flow-ul { width: 96px; }
-.col-flow-act { width: 48px; }
+.col-flow-rule { width: 132px; }
+.col-flow-channel { width: 22%; }
+.col-flow-dl { width: 82px; }
+.col-flow-ul { width: 82px; }
+.col-flow-act { width: 44px; }
+.col-flow-act-multi { width: 72px; }
+.flow-rule-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--subtle);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
 .flow-list :is(td, th) {
   text-align: left;
   padding: 6px 10px;
@@ -817,6 +842,22 @@ dialog::backdrop {
   border-color: var(--line-strong);
   color: var(--ink);
   font-weight: 500;
+}
+.scope-dropdown {
+  gap: 4px;
+  padding: 0 6px 0 8px;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.scope-dropdown[aria-expanded="true"] .port-caret {
+  transform: rotate(180deg);
+  color: var(--ink);
+}
+@media (hover: hover) {
+  .scope-dropdown:enabled:hover {
+    background: var(--soft);
+    border-color: var(--line-strong);
+    color: var(--ink);
+  }
 }
 .vpn-paused-banner {
   display: flex;

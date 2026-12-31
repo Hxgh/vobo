@@ -816,3 +816,116 @@ fn android_split_dns_avoids_domestic_overseas_race() -> Result<()> {
     assert!(res_only["dns"].get("nameserver-policy").is_none());
     Ok(())
 }
+
+#[test]
+fn desktop_smart_geoip_dns_and_fallback_policy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for name in [
+        "geosite-private.mrs",
+        "geosite-cn.mrs",
+        "geosite-geolocation-!cn.mrs",
+        "geoip-private.mrs",
+        "geoip-cn.mrs",
+    ] {
+        std::fs::write(tmp.path().join(name), b"placeholder")?;
+    }
+    let (mut c, n, s) = fixture();
+    let mut comp = Compiler::new(tmp.path(), Topology::MultiProcess);
+    comp.set_rule_dir(tmp.path().to_path_buf());
+
+    // DefaultProxy fallback: resolves unknown domains via internal cached system DNS
+    // after known !cn domains already matched without local DNS. Residential stays isolated.
+    c.default_channel.mode = Mode::Smart;
+    c.default_channel.fallback_policy = FallbackPolicy::DefaultProxy;
+    let units = comp.compile(&c, &n, &s)?;
+    assert_eq!(units.len(), 2);
+    let def: Value = serde_yaml_ng::from_str(&units[0].yaml)?;
+    let rules: Vec<&str> = def["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rules,
+        vec![
+            "RULE-SET,geosite-private,DIRECT",
+            "RULE-SET,geoip-private,DIRECT,no-resolve",
+            "RULE-SET,geosite-cn,DIRECT",
+            "RULE-SET,geosite-geolocation-!cn,default",
+            "RULE-SET,geoip-private,DIRECT",
+            "RULE-SET,geoip-cn,DIRECT",
+            "MATCH,default",
+        ]
+    );
+    assert_eq!(def["dns"]["enable"], true);
+    assert_eq!(def["dns"]["enhanced-mode"], "normal");
+    assert_eq!(def["dns"]["use-system-hosts"], true);
+    assert_eq!(def["dns"]["nameserver"], json!(["system"]));
+    assert!(def["dns"].get("listen").is_none());
+    assert!(def.get("tun").is_none());
+    assert!(def.get("sniffer").is_none());
+
+    let res: Value = serde_yaml_ng::from_str(&units[1].yaml)?;
+    for key in ["dns", "tun", "sniffer", "rule-providers"] {
+        assert!(res.get(key).is_none(), "residential must not contain {key}");
+    }
+
+    // Direct fallback: unlisted domains go DIRECT with zero extra DNS overhead.
+    c.default_channel.fallback_policy = FallbackPolicy::Direct;
+    let direct_fb = comp.compile(&c, &n, &s)?;
+    let def_direct: Value = serde_yaml_ng::from_str(&direct_fb[0].yaml)?;
+    let direct_rules: Vec<&str> = def_direct["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        direct_rules,
+        vec![
+            "RULE-SET,geosite-private,DIRECT",
+            "RULE-SET,geoip-private,DIRECT,no-resolve",
+            "RULE-SET,geosite-cn,DIRECT",
+            "RULE-SET,geosite-geolocation-!cn,default",
+            "RULE-SET,geoip-cn,DIRECT,no-resolve",
+            "MATCH,DIRECT",
+        ]
+    );
+    assert!(def_direct.get("dns").is_none());
+
+    // Global and Direct modes never attach desktop DNS.
+    c.default_channel.fallback_policy = FallbackPolicy::DefaultProxy;
+    for mode in [Mode::Global, Mode::Direct] {
+        c.default_channel.mode = mode;
+        let u = comp.compile(&c, &n, &s)?;
+        let cfg: Value = serde_yaml_ng::from_str(&u[0].yaml)?;
+        assert!(cfg.get("dns").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_state_stops_when_all_channels_disabled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path())?;
+    let mut core = VoboCore::new(store, MockEngine::default(), Topology::MultiProcess)?;
+    let mut c = CoreConfig::default();
+    c.default_channel.enabled = true;
+    c.default_channel.mode = Mode::Direct;
+    core.apply(c.clone()).await?;
+    core.start().await?;
+    assert_eq!(core.status().state, RunState::Running);
+
+    c.default_channel.enabled = false;
+    core.apply(c.clone()).await?;
+    assert_eq!(core.status().state, RunState::Stopped);
+    assert!(!core.status().default_channel.running);
+
+    c.default_channel.enabled = true;
+    core.apply(c).await?;
+    assert_eq!(core.status().state, RunState::Running);
+    assert!(core.status().default_channel.running);
+    core.stop()?;
+    Ok(())
+}

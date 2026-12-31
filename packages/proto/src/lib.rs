@@ -13,6 +13,13 @@ pub enum Protocol {
     Trojan,
     Vless,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackPolicy {
+    #[default]
+    DefaultProxy,
+    Direct,
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -178,6 +185,8 @@ pub struct DefaultChannelConfig {
     pub auth: Option<Auth>,
     pub port: u16,
     pub mode: Mode,
+    #[serde(default)]
+    pub fallback_policy: FallbackPolicy,
     /// Zero disables automatic rule updates.
     #[serde(default = "rule_interval")]
     pub rule_update_interval_secs: u64,
@@ -200,6 +209,7 @@ impl Default for DefaultChannelConfig {
             auth: Default::default(),
             port: 7890,
             mode: Default::default(),
+            fallback_policy: FallbackPolicy::default(),
             rule_update_interval_secs: rule_interval(),
             take_system_proxy: Default::default(),
             active_subscription_id: Default::default(),
@@ -473,6 +483,10 @@ pub struct FlowEntry {
     pub chains: Vec<String>,
     pub upload: u64,
     pub download: u64,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default, alias = "rulePayload")]
+    pub rule_payload: String,
     pub metadata: Params,
 }
 impl ResidentialChannelConfig {

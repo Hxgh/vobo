@@ -136,6 +136,15 @@ fn serde_defaults() {
     let c: CoreConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(c.default_channel.listen_host, "127.0.0.1");
     assert_eq!(c.default_channel.port, 7890);
+    assert_eq!(c.default_channel.fallback_policy, FallbackPolicy::DefaultProxy);
+    let direct_fallback: CoreConfig = serde_json::from_value(json!({
+        "default_channel": { "fallback_policy": "direct" }
+    }))
+    .unwrap();
+    assert_eq!(
+        direct_fallback.default_channel.fallback_policy,
+        FallbackPolicy::Direct
+    );
     assert_eq!(ResidentialChannelConfig::at(1).unwrap().port, 7899);
     assert_eq!(c.policy.latency_thresholds_ms, [300, 600, 1200]);
     assert_eq!(c.policy.sample_interval_secs, 60);

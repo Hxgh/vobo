@@ -1,5 +1,47 @@
 import { el, button } from "./dom.js";
 import { createIconButton, icon } from "./icons.js";
+import { openPopoverMenu } from "./popover.js";
+
+const BUILTIN_RULE_LABELS = {
+  "geosite-private": "builtin_rs_private_domain",
+  "geoip-private": "builtin_rs_private_ip",
+  "geosite-cn": "builtin_rs_cn_domain",
+  "geosite-geolocation-!cn": "builtin_rs_non_cn_domain",
+  "geoip-cn": "builtin_rs_cn_ip",
+};
+
+export function formatFlowRule(t, flow) {
+  const rule = String(flow?.rule || "").trim();
+  const payload = String(flow?.rule_payload ?? flow?.rulePayload ?? "").trim();
+  if (!rule) return "—";
+  if (rule === "RuleSet") {
+    const key = BUILTIN_RULE_LABELS[payload];
+    return key ? t(key) : payload || rule;
+  }
+  if (rule === "Match") return t("rule_match_fallback");
+  if (["DomainSuffix", "Domain", "DomainKeyword", "IPCIDR", "IPCIDR6"].includes(rule)) {
+    return payload ? `${t("rule_custom_match")} · ${payload}` : t("rule_custom_match");
+  }
+  return payload ? `${rule} · ${payload}` : rule;
+}
+
+export function buildQuickRuleSpec(flow) {
+  const host = String(flow?.metadata?.host || "")
+    .trim()
+    .replace(/\.$/, "")
+    .toLowerCase();
+  if (host && !host.includes(":") && !/^\d+(?:\.\d+){3}$/.test(host)) {
+    return { match_type: "domain_suffix", pattern: host };
+  }
+  const ip = String(flow?.metadata?.destinationIP || "").trim();
+  if (ip) {
+    return {
+      match_type: "ip_cidr",
+      pattern: ip.includes("/") ? ip : ip + (ip.includes(":") ? "/128" : "/32"),
+    };
+  }
+  return null;
+}
 
 export const DIAG_LAYERS = ["network", "dns", "subscription", "transit", "residential", "ip_drift", "engine"];
 const PROBE_TARGETS = [
@@ -213,7 +255,7 @@ export function createTrafficChart({ t, capacity = 60 }) {
   return { el: root, update: (sample) => updateBatch([sample]), updateBatch };
 }
 
-export function createConnectionTable({ t, connections = [], onDisconnect }) {
+export function createConnectionTable({ t, connections = [], onDisconnect, onQuickRule }) {
   if (!connections.length) {
     return el("div", "flow-list", t("no_connections"));
   }
@@ -223,15 +265,17 @@ export function createConnectionTable({ t, connections = [], onDisconnect }) {
     "colgroup",
     "",
     el("col", "col-flow-target"),
+    el("col", "col-flow-rule"),
     el("col", "col-flow-channel"),
     el("col", "col-flow-dl"),
     el("col", "col-flow-ul"),
-    el("col", "col-flow-act"),
+    el("col", onQuickRule ? "col-flow-act-multi" : "col-flow-act"),
   );
   const header = el(
     "tr",
     "",
     el("th", "", t("target")),
+    el("th", "", t("matched_rule")),
     el("th", "", t("channel")),
     el("th", "col-right", t("download")),
     el("th", "col-right", t("upload")),
@@ -249,11 +293,48 @@ export function createConnectionTable({ t, connections = [], onDisconnect }) {
     return token;
   };
 
+  const makeRuleButton = (flow, spec) => {
+    const btn = createIconButton({
+      icon: "plus",
+      title: t("quick_rule"),
+      label: `${t("quick_rule")} ${spec.pattern}`,
+      size: "sm",
+      variant: "ghost",
+      onClick: () => {
+        openPopoverMenu(btn, [
+          {
+            icon: "arrowRight",
+            label: t("quick_rule_direct"),
+            onSelect: () => onQuickRule({ ...spec, target: "direct" }, flow.id),
+          },
+          {
+            icon: "globe",
+            label: t("quick_rule_proxy"),
+            onSelect: () => onQuickRule({ ...spec, target: "default_proxy" }, flow.id),
+          },
+          { sep: true },
+          {
+            icon: "shield",
+            label: t("quick_rule_reject"),
+            danger: true,
+            onSelect: () => onQuickRule({ ...spec, target: "reject" }, flow.id),
+          },
+        ]);
+      },
+    });
+    btn.setAttribute("aria-haspopup", "menu");
+    btn.setAttribute("aria-expanded", "false");
+    return btn;
+  };
+
   for (const flow of connections) {
     const target = flow.target || flow.metadata?.host || flow.metadata?.destinationIP || "—";
+    const ruleLabel = formatFlowRule(t, flow);
+    const rawRule = [flow.rule, flow.rule_payload ?? flow.rulePayload].filter(Boolean).join(" · ");
     const channel =
       flow.channel ||
       (flow.chains?.length ? flow.chains.map(formatChainToken).join(" → ") : "—");
+    const spec = onQuickRule ? buildQuickRuleSpec(flow) : null;
     const stopWide = createIconButton({
       icon: "unlink",
       title: t("disconnect"),
@@ -265,16 +346,25 @@ export function createConnectionTable({ t, connections = [], onDisconnect }) {
     stopWide.disabled = !onDisconnect;
 
     const targetCell = el("td", "truncate", Object.assign(el("span", "truncate", target), { title: target }));
+    const ruleCell = el(
+      "td",
+      "truncate",
+      Object.assign(el("span", "flow-rule-pill truncate", ruleLabel), { title: rawRule || ruleLabel }),
+    );
     const channelCell = el("td", "truncate muted", Object.assign(el("span", "truncate", channel), { title: channel }));
+    const actWide = spec
+      ? el("td", "col-right", el("span", "flow-actions", makeRuleButton(flow, spec), stopWide))
+      : el("td", "col-right", stopWide);
     body.append(
       el(
         "tr",
         "",
         targetCell,
+        ruleCell,
         channelCell,
         el("td", "mono col-right", bytes(flow.download)),
         el("td", "mono col-right", bytes(flow.upload)),
-        el("td", "col-right", stopWide),
+        actWide,
       ),
     );
 
@@ -287,24 +377,28 @@ export function createConnectionTable({ t, connections = [], onDisconnect }) {
       onClick: () => onDisconnect?.(flow.id),
     });
     stopNarrow.disabled = !onDisconnect;
-    narrowList.append(
+    const narrowTop = el(
+      "div",
+      "narrow-row-top",
+      Object.assign(el("span", "truncate grow node-title", target), { title: target }),
+      ...(spec ? [makeRuleButton(flow, spec)] : []),
+      stopNarrow,
+    );
+    const narrowMeta = el(
+      "div",
+      "narrow-row-meta narrow-flow-meta muted",
+      el("span", "truncate grow", channel),
+      ...(flow.rule
+        ? [Object.assign(el("span", "flow-rule-pill truncate", ruleLabel), { title: rawRule || ruleLabel })]
+        : []),
       el(
-        "article",
-        "narrow-row",
-        el("div", "narrow-row-top", Object.assign(el("span", "truncate grow node-title", target), { title: target }), stopNarrow),
-        el(
-          "div",
-          "narrow-row-meta narrow-flow-meta muted",
-          el("span", "truncate grow", channel),
-          el(
-            "span",
-            "narrow-flow-bytes mono",
-            el("span", "", "↓ " + bytes(flow.download)),
-            el("span", "", "↑ " + bytes(flow.upload)),
-          ),
-        ),
+        "span",
+        "narrow-flow-bytes mono",
+        el("span", "", "↓ " + bytes(flow.download)),
+        el("span", "", "↑ " + bytes(flow.upload)),
       ),
     );
+    narrowList.append(el("article", "narrow-row", narrowTop, narrowMeta));
   }
   table.append(colgroup, el("thead", "", header), body);
   return el("div", "flow-list", table, narrowList);

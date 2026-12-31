@@ -39,6 +39,7 @@ type ConfigSnapshot = {
   default_channel: {
     enabled?: boolean;
     port: number;
+    fallback_policy?: string;
     rule_update_interval_secs?: number;
     active_subscription_id?: string | null;
     auto_fallback_subscriptions?: boolean;
@@ -601,9 +602,11 @@ export function settings(
 
       const ruleInterval = d?.rule_update_interval_secs ?? VOBO_DEFAULTS.rule_update_interval_secs;
       const refreshRoute = p.refresh_route ?? VOBO_DEFAULTS.refresh_route;
+      const fallbackPolicy = d?.fallback_policy ?? VOBO_DEFAULTS.fallback_policy;
       const isUpdateDefault =
         refreshRoute === VOBO_DEFAULTS.refresh_route &&
-        ruleInterval === VOBO_DEFAULTS.rule_update_interval_secs;
+        ruleInterval === VOBO_DEFAULTS.rule_update_interval_secs &&
+        fallbackPolicy === VOBO_DEFAULTS.fallback_policy;
 
       const sampleInterval = p.sample_interval_secs ?? VOBO_DEFAULTS.sample_interval_secs;
       const thresholds = p.latency_thresholds_ms ?? VOBO_DEFAULTS.latency_thresholds_ms;
@@ -632,9 +635,12 @@ export function settings(
 
       const listenPort = d?.port ?? VOBO_DEFAULTS.listen_port;
       const listenHost = d?.listen_host ?? VOBO_DEFAULTS.listen_host;
+      const takeSysProxy = Boolean(d?.take_system_proxy);
+      const authBlocksSysProxy = Boolean(d?.auth?.username);
       const isListenDefault =
         listenPort === VOBO_DEFAULTS.listen_port &&
         listenHost === VOBO_DEFAULTS.listen_host &&
+        takeSysProxy === VOBO_DEFAULTS.take_system_proxy &&
         !d?.allow_lan &&
         !(d?.allowed_ips?.length) &&
         !d?.auth;
@@ -652,10 +658,28 @@ export function settings(
             action: groupResetAction(isUpdateDefault, () =>
               commitPolicy((c) => {
                 c.default_channel.rule_update_interval_secs = VOBO_DEFAULTS.rule_update_interval_secs;
+                c.default_channel.fallback_policy = VOBO_DEFAULTS.fallback_policy;
                 c.policy = { ...c.policy, refresh_route: VOBO_DEFAULTS.refresh_route };
               }),
             ),
             items: [
+              createSettingsItem({
+                title: t("fallback_policy"),
+                sub: t("fallback_policy_desc"),
+                control: createSelectControl({
+                  label: t("fallback_policy"),
+                  value: fallbackPolicy,
+                  focusKey: "fallback_policy",
+                  options: [
+                    ["default_proxy", t("fallback_proxy")],
+                    ["direct", t("fallback_direct")],
+                  ],
+                  onChange: (v) =>
+                    commitPolicy((c) => {
+                      c.default_channel.fallback_policy = v;
+                    }),
+                }),
+              }),
               createSettingsItem({
                 title: t("refresh_route"),
                 control: createSelectControl({
@@ -870,9 +894,28 @@ export function settings(
                 c.default_channel.allow_lan = VOBO_DEFAULTS.allow_lan;
                 c.default_channel.allowed_ips = [...VOBO_DEFAULTS.allowed_ips];
                 c.default_channel.auth = VOBO_DEFAULTS.auth;
+                c.default_channel.take_system_proxy = VOBO_DEFAULTS.take_system_proxy;
               }),
             ),
             items: [
+              createSettingsItem({
+                title: t("access_mode"),
+                sub: authBlocksSysProxy ? t("access_auth_port_only") : t("access_mode_desc"),
+                control: createSelectControl({
+                  label: t("access_mode"),
+                  value: takeSysProxy ? "system_proxy" : "port_only",
+                  disabled: authBlocksSysProxy,
+                  focusKey: "default_access_mode",
+                  options: [
+                    ["system_proxy", t("access_system_proxy")],
+                    ["port_only", t("access_port_only")],
+                  ],
+                  onChange: (v) =>
+                    commitPolicy((c) => {
+                      c.default_channel.take_system_proxy = v === "system_proxy";
+                    }),
+                }),
+              }),
               numberRow(
                 "listen_port",
                 listenPort,

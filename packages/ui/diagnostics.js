@@ -7,9 +7,10 @@ import {
   createTrafficChart,
   createConnectionTable,
   createDiagnosticTimeline,
+  formatFlowRule,
 } from "./diag-views.js";
 
-export function diagnostics(t, transport, events, run, getStatus) {
+export function diagnostics(t, transport, events, run, getStatus, onQuickRule) {
   const m = modal(t, "diagnostics");
   m.dialog.id = "diag-dialog";
 
@@ -155,13 +156,26 @@ export function diagnostics(t, transport, events, run, getStatus) {
         ? rawFlows.filter((flow) => {
             const target = flow.target || flow.metadata?.host || flow.metadata?.destinationIP || "";
             const channel = flow.channel || flow.chains?.join(" ") || "";
-            return (target + " " + channel).toLowerCase().includes(q);
+            const rule = [flow.rule, flow.rule_payload ?? flow.rulePayload, formatFlowRule(t, flow)].join(" ");
+            return (target + " " + channel + " " + rule).toLowerCase().includes(q);
           })
         : rawFlows;
       tabBody.replaceChildren(
         createConnectionTable({
           t,
           connections: filtered,
+          onQuickRule: onQuickRule
+            ? (spec, flowId) =>
+                run(async () => {
+                  await onQuickRule(spec, flowId);
+                  if (closed) return;
+                  if (flowId) {
+                    revision++;
+                    rawFlows = rawFlows.filter((f) => f.id !== flowId);
+                    if (activeTab === "connections") renderActiveTab();
+                  }
+                }, m.error)
+            : undefined,
           onDisconnect: (id) =>
             run(async () => {
               await transport.closeFlow(id);

@@ -149,6 +149,7 @@ export function createRulesView({
   onQuery,
   onFoldToggle,
   onUpdateRules,
+  onFallbackPolicy,
   onAddRule,
   onEditRule,
   onToggleRule,
@@ -229,6 +230,43 @@ export function createRulesView({
   const builtinFold = el("details", "fold-section builtin-rules-fold", summaryRow, foldBody);
   builtinFold.open = Boolean(foldOpen);
   if (onFoldToggle) builtinFold.addEventListener("toggle", () => onFoldToggle(builtinFold.open));
+
+  const fallbackPolicy =
+    config?.default_channel?.fallback_policy === "direct" ? "direct" : "default_proxy";
+  const fallbackSeg = el("div", "segmented fallback-seg");
+  fallbackSeg.setAttribute("role", "group");
+  fallbackSeg.setAttribute("aria-label", t("fallback_policy"));
+  for (const [id, labelKey] of [
+    ["default_proxy", "fallback_proxy"],
+    ["direct", "fallback_direct"],
+  ]) {
+    const b = button(
+      "",
+      t(labelKey),
+      !rulesPaused &&
+        onFallbackPolicy &&
+        (() => {
+          if (id !== fallbackPolicy) onFallbackPolicy(id);
+        }),
+    );
+    b.setAttribute("aria-pressed", String(id === fallbackPolicy));
+    fallbackSeg.append(b);
+  }
+  const fallbackBar = el(
+    "div",
+    "fallback-bar",
+    el(
+      "div",
+      "fallback-bar-main",
+      el("span", "fallback-bar-title", t("fallback_policy")),
+      el(
+        "span",
+        "fallback-bar-hint muted",
+        t(fallbackPolicy === "direct" ? "builtin_direct_hint" : "builtin_smart_hint"),
+      ),
+    ),
+    fallbackSeg,
+  );
 
   // Controls bar (single compact row on narrow <640px)
   const hasResRules = allRules.some((r) => ruleTargetKind(r.target) === "residential");
@@ -399,6 +437,6 @@ export function createRulesView({
   if (rulesPaused) {
     nodes.push(el("div", "settings-note vpn-paused-banner", icon("shield"), el("span", "", t("vpn_rules_paused"))));
   }
-  nodes.push(builtinFold, controls, listWrap);
+  nodes.push(builtinFold, fallbackBar, controls, listWrap);
   return el("div", "tab-pane", ...nodes);
 }

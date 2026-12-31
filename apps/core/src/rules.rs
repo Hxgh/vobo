@@ -160,6 +160,10 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
         Mode::Direct => return Ok(vec!["MATCH,DIRECT".into()]),
         _ => (),
     }
+    let fallback_target = match c.default_channel.fallback_policy {
+        FallbackPolicy::DefaultProxy => "default",
+        FallbackPolicy::Direct => "DIRECT",
+    };
     if baseline {
         out.extend(
             [
@@ -167,10 +171,18 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
                 "RULE-SET,geoip-private,DIRECT,no-resolve",
                 "RULE-SET,geosite-cn,DIRECT",
                 "RULE-SET,geosite-geolocation-!cn,default",
-                "RULE-SET,geoip-cn,DIRECT,no-resolve",
             ]
             .map(String::from),
         );
+        if c.default_channel.fallback_policy == FallbackPolicy::DefaultProxy {
+            // Known overseas domains already matched above without local DNS.
+            // Resolve remaining unknown domains once so unlisted intranet and
+            // domestic sites route DIRECT instead of falling through to proxy.
+            out.push("RULE-SET,geoip-private,DIRECT".into());
+            out.push("RULE-SET,geoip-cn,DIRECT".into());
+        } else {
+            out.push("RULE-SET,geoip-cn,DIRECT,no-resolve".into());
+        }
     } else {
         // Legacy hosts without a baseline keep local destinations reachable.
         out.extend(
@@ -188,7 +200,7 @@ pub(crate) fn table(c: &CoreConfig, single: bool, baseline: bool) -> Result<Vec<
             out.push(format!("IP-CIDR,{a}.{b}.0.0/{bits},DIRECT,no-resolve"));
         }
     }
-    out.push("MATCH,default".into());
+    out.push(format!("MATCH,{fallback_target}"));
     if single {
         out.push("MATCH,REJECT".into());
     }

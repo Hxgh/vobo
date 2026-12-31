@@ -65,7 +65,13 @@ impl Snapshot {
             port,
             authenticated: false,
         };
-        let mut list = self.bypass.clone();
+        let mut list: Vec<String> = self
+            .bypass
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("<local>"))
+            .map(str::to_string)
+            .collect();
         list.extend(bypass());
         list.sort();
         list.dedup();
@@ -200,6 +206,8 @@ mod windows {
                     .as_deref()
                     .unwrap_or("")
                     .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
                     .collect(),
                 win_bypass,
@@ -366,6 +374,27 @@ mod tests {
         assert!(guard.port().is_none());
         assert!(store.load::<Option<Backup>>(SYSTEM)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn routed_bypass_dedups_local_and_drops_empty_entries() {
+        let base = Snapshot {
+            bypass: vec![
+                "".into(),
+                "  ".into(),
+                "<local>".into(),
+                "example.com".into(),
+                "localhost".into(),
+            ],
+            ..Default::default()
+        };
+        let routed = base.routed(7890);
+        assert!(!routed.bypass.iter().any(|s| s.is_empty() || s.eq_ignore_ascii_case("<local>")));
+        assert!(routed.bypass.iter().any(|s| s == "example.com"));
+        let win = routed.win_bypass.unwrap();
+        assert!(win.starts_with("<local>;"));
+        assert!(!win.contains(";;"));
+        assert_eq!(win.matches("<local>").count(), 1);
     }
 
     #[cfg(target_os = "macos")]

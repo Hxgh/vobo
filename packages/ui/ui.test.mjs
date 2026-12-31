@@ -11,10 +11,12 @@ import {
   createResidentialList,
 } from "./channel-views.js";
 import {
+  buildQuickRuleSpec,
   createConnectionTable,
   createDiagnosticLayers,
   createDiagnosticTimeline,
   createTrafficChart,
+  formatFlowRule,
 } from "./diag-views.js";
 import {
   createNodesView,
@@ -237,7 +239,8 @@ test("overview cards, proxy commands, region grid and residential states", ctx =
   defaultCard.findClass("exit-pin-reset")[0].click();
   assert.equal(unpinned, true);
   assert.equal(defaultCard.findClass("card-footer-cta").length, 0);
-  assert.equal(defaultCard.findClass("footer-switch").length, 1);
+  assert.equal(defaultCard.findClass("footer-switch").length, 0);
+  assert.equal(defaultCard.findClass("scope-dropdown").length, 1);
   assert.equal(defaultCard.findClass("listen-badge").length, 1);
 
   const stoppedCard = createDefaultChannelCard({
@@ -383,9 +386,31 @@ test("nodes and rules views filter cleanly and default rules fold is collapsed",
   ];
   assert.equal(filterRules(rules, { action: "residential", channels: [{ id: "r1", name: "Home" }] }).length, 1);
   assert.equal(filterRules(rules, { query: "home", channels: [{ id: "r1", name: "Home" }] }).length, 1);
-  const rulesView = createRulesView({ t, config: { rules, residential_channels: [{ id: "r1", name: "Home" }] }, status: {} });
+  let nextFallback = null;
+  const rulesView = createRulesView({
+    t,
+    config: {
+      default_channel: { fallback_policy: "default_proxy" },
+      rules,
+      residential_channels: [{ id: "r1", name: "Home" }],
+    },
+    status: {},
+    onFallbackPolicy: (v) => { nextFallback = v; },
+  });
   const fold = rulesView.find("details")[0];
   assert.equal(fold.open, false);
+  const fallbackSeg = rulesView.findClass("fallback-seg")[0];
+  assert.equal(fallbackSeg.children.length, 2);
+  assert.equal(fallbackSeg.children[0].attrs["aria-pressed"], "true");
+  assert.equal(fallbackSeg.children[1].attrs["aria-pressed"], "false");
+  fallbackSeg.children[1].click();
+  assert.equal(nextFallback, "direct");
+  const directRulesView = createRulesView({
+    t,
+    config: { default_channel: { fallback_policy: "direct" }, rules, residential_channels: [] },
+    status: {},
+  });
+  assert.equal(directRulesView.findClass("fallback-bar-hint")[0].children[0], "builtin_direct_hint");
   const builtinCells = rulesView.findClass("builtin-rule-cell");
   assert.equal(builtinCells.length, 5);
   assert.equal(builtinCells[0].title, "geosite-private");
@@ -417,6 +442,24 @@ test("bounded traffic plot, 7-layer diagnostics, individual disconnect and timel
   assert.equal(sampled.el.find("span")[2].children[0], "total ≈ 8 B");
   let stopped;
   const hashId = "n" + "a".repeat(64);
+  assert.equal(formatFlowRule(t, { rule: "RuleSet", rule_payload: "geoip-cn" }), "builtin_rs_cn_ip");
+  assert.equal(formatFlowRule(t, { rule: "RuleSet", rulePayload: "geosite-geolocation-!cn" }), "builtin_rs_non_cn_domain");
+  assert.equal(formatFlowRule(t, { rule: "Match" }), "rule_match_fallback");
+  assert.equal(formatFlowRule(t, { rule: "DomainSuffix", rule_payload: "example.com" }), "rule_custom_match · example.com");
+  assert.deepEqual(buildQuickRuleSpec({ metadata: { host: "WX.Example.COM." } }), {
+    match_type: "domain_suffix",
+    pattern: "wx.example.com",
+  });
+  assert.deepEqual(buildQuickRuleSpec({ metadata: { destinationIP: "203.0.113.5" } }), {
+    match_type: "ip_cidr",
+    pattern: "203.0.113.5/32",
+  });
+  assert.deepEqual(buildQuickRuleSpec({ metadata: { destinationIP: "2001:db8::1" } }), {
+    match_type: "ip_cidr",
+    pattern: "2001:db8::1/128",
+  });
+  assert.equal(buildQuickRuleSpec({ metadata: {} }), null);
+
   const table = createConnectionTable({ t, connections: [{ id: "one", chains: [hashId, "default"] }, { id: "two" }],
     onDisconnect: id => { stopped = id; } });
   const flowMeta = table.findClass("narrow-flow-meta")[0];
@@ -424,6 +467,14 @@ test("bounded traffic plot, 7-layer diagnostics, individual disconnect and timel
   assert.equal(flowMeta.children[0].children[0], "…aaaaaa → default_channel");
   table.find("button")[1].click();
   assert.equal(stopped, "two");
+  const quickTable = createConnectionTable({
+    t,
+    connections: [{ id: "q1", rule: "RuleSet", rule_payload: "geoip-cn", chains: ["DIRECT"], metadata: { host: "example.com" } }],
+    onDisconnect: () => {},
+    onQuickRule: () => {},
+  });
+  assert.equal(quickTable.findClass("flow-rule-pill")[0].children[0], "builtin_rs_cn_ip");
+  assert.equal(quickTable.findClass("flow-actions").length, 1);
   const list = createDiagnosticTimeline({ t, events: [{ layer: "ip_drift", time: "12:00" }] });
   assert.equal(list.find("div")[0].children[0], "diag_6 · fix_6");
 });
@@ -481,6 +532,8 @@ test("duration helpers, presets and VOBO_DEFAULTS stay consistent", () => {
   }
 
   assert.equal(VOBO_DEFAULTS.listen_port, 7890);
+  assert.equal(VOBO_DEFAULTS.take_system_proxy, true);
+  assert.equal(VOBO_DEFAULTS.fallback_policy, "default_proxy");
   assert.equal(VOBO_DEFAULTS.rule_update_interval_secs, 86400);
   assert.equal(VOBO_DEFAULTS.sample_interval_secs, 60);
   assert.deepEqual(VOBO_DEFAULTS.latency_thresholds_ms, [300, 600, 1200]);
@@ -598,6 +651,13 @@ test("unified overview hides local ports in single_vpn mode and shows scope badg
     systemProxyActive: true,
   });
   assert.ok(JSON.stringify(deskCard).includes("scope_sysproxy_active"));
+  const deskPortOnly = createDefaultChannelCard({
+    t,
+    channel: { id: "default", mode: "smart", port: 7890, enabled: false, running: false, take_system_proxy: false },
+    systemProxy: true,
+    systemProxyActive: false,
+  });
+  assert.ok(JSON.stringify(deskPortOnly).includes("access_port_only"));
 
   const deskRes = createResidentialList({
     t,
@@ -745,4 +805,67 @@ test("diagnostics coalesces tab changes, retries failures and pauses in the back
   visible(true);
   ctx.mock.timers.tick(6000);
   assert.deepEqual(calls, []);
+});
+
+test("desktop switches stay synchronized when core is stopped", async ctx => {
+  mockDocument(ctx);
+  const root = new NodeStub("main");
+  let cfg = {
+    default_channel: { enabled: true, port: 7890, mode: "smart", take_system_proxy: true, fallback_policy: "default_proxy" },
+    subscriptions: [{ id: "s", name: "Example", enabled: true }],
+    residential_channels: [],
+    rules: [],
+  };
+  let st = { state: "stopped", default_channel: { running: false }, system_proxy: { active: false } };
+  let starts = 0;
+  let applies = 0;
+  let pushStatus;
+  const app = await createWorkspace({
+    root,
+    t: (k) => k,
+    systemProxy: true,
+    transport: {
+      onStatus(cb) { pushStatus = cb; },
+      getConfig: () => structuredClone(cfg),
+      getStatus: () => structuredClone(st),
+      applyConfig(next) {
+        applies++;
+        cfg = structuredClone(next);
+        st = cfg.default_channel.enabled
+          ? { state: "running", default_channel: { running: true }, system_proxy: { active: Boolean(cfg.default_channel.take_system_proxy) } }
+          : { state: "stopped", default_channel: { running: false }, system_proxy: { active: false } };
+        pushStatus?.(structuredClone(st));
+      },
+      start() {
+        starts++;
+        st = { state: "running", default_channel: { running: true }, system_proxy: { active: true } };
+      },
+      stop() {
+        st = { state: "stopped", default_channel: { running: false }, system_proxy: { active: false } };
+      },
+    },
+  });
+  ctx.after(() => app.destroy());
+  // Even though cfg.default_channel.enabled is true, core is stopped so switch renders unchecked.
+  const sw = root.findClass("switch")[0];
+  assert.equal(sw.attrs["aria-checked"], "false");
+  // Clicking the switch resumes via start() rather than flipping enabled to false.
+  sw.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(starts, 1);
+  assert.equal(applies, 0);
+  assert.equal(root.findClass("switch")[0].attrs["aria-checked"], "true");
+
+  // Clicking the switch again turns default channel off cleanly.
+  root.findClass("switch")[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(applies, 1);
+  assert.equal(cfg.default_channel.enabled, false);
+  assert.equal(root.findClass("switch")[0].attrs["aria-checked"], "false");
+
+  // If all channels are disabled while stopped, toggleCore enables default_channel.
+  await app.toggleCore();
+  assert.equal(applies, 2);
+  assert.equal(cfg.default_channel.enabled, true);
+  assert.equal(root.findClass("switch")[0].attrs["aria-checked"], "true");
 });

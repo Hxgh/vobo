@@ -463,21 +463,48 @@ export function createDefaultChannelCard(opts) {
   } else {
     const listenBadge = el("span", "listen-badge", channel.allow_lan ? t("lan_shared") : t("local_only"));
     if (systemProxy) {
-      const sw = createSwitchControl({
-        label: t("system_proxy"),
-        checked: Boolean(channel.take_system_proxy),
-        disabled: !onSystemProxy,
-        onToggle: (next) => onSystemProxy?.(next),
-      });
-      const scopeBadge = el(
-        "span",
-        "scope-badge" + (systemProxyActive ? " is-active" : ""),
-        systemProxyActive ? t("scope_sysproxy_active") : t("scope_port_only"),
+      const wantsSystemProxy = Boolean(channel.take_system_proxy);
+      const authBlocksSysProxy = Boolean(channel.auth?.username);
+      const modeText = systemProxyActive
+        ? t("scope_sysproxy_active")
+        : wantsSystemProxy
+          ? t("access_system_proxy")
+          : t("access_port_only");
+      const caret = icon("chevron");
+      caret.classList.add("port-caret");
+      const modeBtn = button(
+        "scope-badge scope-dropdown" + (systemProxyActive ? " is-active" : ""),
+        "",
+        onSystemProxy &&
+          (() => {
+            openPopoverMenu(modeBtn, [
+              {
+                icon: "globe",
+                label: t("access_system_proxy"),
+                active: wantsSystemProxy,
+                disabled: authBlocksSysProxy,
+                title: authBlocksSysProxy ? t("access_auth_port_only") : undefined,
+                onSelect: () => {
+                  if (!wantsSystemProxy) onSystemProxy(true);
+                },
+              },
+              {
+                icon: "terminal",
+                label: t("access_port_only"),
+                active: !wantsSystemProxy,
+                onSelect: () => {
+                  if (wantsSystemProxy) onSystemProxy(false);
+                },
+              },
+            ]);
+          }),
       );
-      footer.append(
-        el("span", "footer-switch", el("span", "", t("system_proxy")), sw),
-        el("span", "card-footer-badges", scopeBadge, listenBadge),
-      );
+      modeBtn.append(el("span", "", modeText), caret);
+      modeBtn.title = authBlocksSysProxy ? t("access_auth_port_only") : t("access_mode");
+      modeBtn.setAttribute("aria-label", `${t("access_mode")}: ${modeText}`);
+      modeBtn.setAttribute("aria-haspopup", "menu");
+      modeBtn.setAttribute("aria-expanded", "false");
+      footer.append(el("span", "card-footer-left", modeBtn), listenBadge);
     } else {
       footer.append(el("span", "card-footer-left", listenBadge));
     }

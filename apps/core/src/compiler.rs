@@ -159,6 +159,7 @@ impl Compiler {
         }
         let has_rule_providers =
             id == "default" && p.rules.iter().any(|r| r.starts_with("RULE-SET,"));
+        let resolves_geoip = id == "default" && p.rules.iter().any(|r| r == "RULE-SET,geoip-cn,DIRECT");
         if self.topology == Topology::SingleInstance {
             // Restrict implicit GLOBAL group so bare transit nodes or DIRECT cannot be selected.
             p.groups
@@ -235,6 +236,18 @@ impl Compiler {
                 "enable": true, "force-dns-mapping": true, "parse-pure-ip": true,
                 "override-destination": false,
                 "sniff": {"HTTP":{"ports":[80,8080]}, "TLS":{"ports":[443,8443]}, "QUIC":{"ports":[443]}}
+            });
+        } else if has_rule_providers
+            && matches!(p.dns_policy, DnsPolicy::DefaultSmart)
+            && resolves_geoip
+        {
+            // Internal-only cached resolver for Smart-mode geoip-private/geoip-cn matching:
+            // never binds a DNS listener, never enables TUN/fake-ip, and never touches residential units.
+            config["dns"] = json!({
+                "enable": true,
+                "enhanced-mode": "normal",
+                "use-system-hosts": true,
+                "nameserver": ["system"]
             });
         }
         if let Some((mut ips, auth)) = p.access {

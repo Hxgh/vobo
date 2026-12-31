@@ -225,13 +225,18 @@ mod tests {
     #[tokio::test]
     async fn connections_and_totals_decode_only_their_own_fields() -> Result<()> {
         let body = r#" {
-            "connections":[{"id":"a","chains":["default"],"metadata":{"host":"example.com","extra":[true,3]}}],
+            "connections":[{"id":"a","chains":["default"],"rule":"RuleSet","rulePayload":"geoip-cn","metadata":{"host":"example.com","extra":[true,3]}}],
             "uploadTotal":123,"downloadTotal":456
         }"#;
         let flows = reply(body, Controller::connections).await?;
         assert_eq!(flows[0].id, "a");
         assert_eq!(flows[0].chains, ["default"]);
+        assert_eq!(flows[0].rule, "RuleSet");
+        assert_eq!(flows[0].rule_payload, "geoip-cn");
         assert_eq!(flows[0].metadata["extra"], json!([true, 3]));
+        let roundtrip: FlowEntry = serde_json::from_value(serde_json::to_value(&flows[0])?)?;
+        assert_eq!(roundtrip.rule, "RuleSet");
+        assert_eq!(roundtrip.rule_payload, "geoip-cn");
         assert_eq!(reply(body, Controller::traffic_totals).await?, (123, 456));
         for empty in ["", "null", "[]", "{}", r#"{"connections":null}"#] {
             assert!(reply(empty, Controller::connections).await?.is_empty());

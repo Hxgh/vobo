@@ -55,6 +55,8 @@ export function openPopoverMenu(anchor, entries) {
     const item = document.createElement("button");
     item.type = "button";
     item.className = `menu-item${entry.danger ? " danger" : ""}${entry.active ? " active" : ""}`;
+    if (entry.disabled) item.disabled = true;
+    if (entry.title) item.title = entry.title;
     if (entry.active !== undefined) {
       item.setAttribute("role", "menuitemradio");
       item.setAttribute("aria-checked", String(!!entry.active));
@@ -68,11 +70,12 @@ export function openPopoverMenu(anchor, entries) {
       item.append(chk);
     }
     item.addEventListener("click", () => {
+      if (item.disabled) return;
       closePopoverMenu();
       anchor.focus({ preventScroll: true });
       entry.onSelect();
     });
-    buttons.push(item);
+    if (!entry.disabled) buttons.push(item);
     menu.append(item);
   }
 

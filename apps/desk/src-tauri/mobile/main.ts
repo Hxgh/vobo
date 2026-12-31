@@ -40,6 +40,7 @@ type ConfigSnapshot = {
   default_channel: {
     enabled?: boolean;
     port: number;
+    fallback_policy?: string;
     rule_update_interval_secs?: number;
     active_subscription_id?: string | null;
     auto_fallback_subscriptions?: boolean;
@@ -483,6 +484,7 @@ async function boot() {
           const d = cfg.default_channel;
           const p = cfg.policy ?? {};
           const ruleSecs = d.rule_update_interval_secs ?? VOBO_DEFAULTS.rule_update_interval_secs;
+          const fallbackPolicy = d.fallback_policy ?? VOBO_DEFAULTS.fallback_policy;
           const refreshRoute = p.refresh_route ?? VOBO_DEFAULTS.refresh_route;
           const tiers = p.latency_thresholds_ms ?? VOBO_DEFAULTS.latency_thresholds_ms;
           const sampleSecs = p.sample_interval_secs ?? VOBO_DEFAULTS.sample_interval_secs;
@@ -498,6 +500,7 @@ async function boot() {
 
           const updateIsDefault =
             ruleSecs === VOBO_DEFAULTS.rule_update_interval_secs &&
+            fallbackPolicy === VOBO_DEFAULTS.fallback_policy &&
             refreshRoute === VOBO_DEFAULTS.refresh_route;
           policyGroups.push({
             title: t("update_and_route"),
@@ -506,12 +509,34 @@ async function boot() {
                 (m) => (policyError = m),
                 (c) => {
                   c.default_channel.rule_update_interval_secs = VOBO_DEFAULTS.rule_update_interval_secs;
+                  c.default_channel.fallback_policy = VOBO_DEFAULTS.fallback_policy;
                   c.policy = { ...c.policy, refresh_route: VOBO_DEFAULTS.refresh_route };
                 },
                 redraw,
               ),
             ),
             items: [
+              createSettingsItem({
+                title: t("fallback_policy"),
+                sub: t("fallback_policy_desc"),
+                control: createSelectControl({
+                  label: t("fallback_policy"),
+                  value: fallbackPolicy,
+                  focusKey: "mobile-fallback-policy",
+                  options: [
+                    ["default_proxy", t("fallback_proxy")],
+                    ["direct", t("fallback_direct")],
+                  ],
+                  onChange: (next) =>
+                    void saveConfig(
+                      (m) => (policyError = m),
+                      (c) => {
+                        c.default_channel.fallback_policy = next;
+                      },
+                      redraw,
+                    ),
+                }),
+              }),
               durationRow(
                 "rule_interval_short",
                 ruleSecs,

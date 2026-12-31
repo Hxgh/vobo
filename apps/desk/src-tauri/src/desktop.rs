@@ -21,7 +21,7 @@ use tauri::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use vobo_core::{VoboCore, compiler::Topology, engine::SubprocessEngine, store::Store};
-use vobo_proto::{CoreCommand, CoreConfig, CoreReply, CoreStatus, RunState};
+use vobo_proto::{CoreCommand, CoreConfig, CoreReply, CoreStatus, DefaultChannelConfig, Mode, RunState};
 
 pub const ID: &str = "io.vobo.client";
 #[derive(Clone, Deserialize, Serialize)]
@@ -117,41 +117,92 @@ fn set_tray_icon(app: &AppHandle, visual: crate::tray_icon::TrayState) {
     }
 }
 
-pub fn tray(app: &AppHandle, p: &Preferences, enabled: bool, proxy: bool) -> tauri::Result<()> {
+pub fn tray(
+    app: &AppHandle,
+    p: &Preferences,
+    d: &DefaultChannelConfig,
+    status: &CoreStatus,
+) -> tauri::Result<()> {
     let state = app.state::<Desk>();
-    let (show, quit, tip, default, system) = if state.effective_locale() == "en" {
+    let proxy_on = status.state != RunState::Stopped && d.enabled;
+    let (show, quit, tip, proxy_label, smart, global, direct) = if state.effective_locale() == "en"
+    {
         (
             "Show window",
             "Quit",
             "Vobo",
-            "Default proxy",
-            "System proxy",
+            if d.take_system_proxy {
+                "Proxy"
+            } else {
+                "Proxy (port only)"
+            },
+            "Smart",
+            "Global",
+            "Direct",
         )
     } else {
-        ("显示窗口", "退出", "伏波", "默认代理", "系统代理")
+        (
+            "显示窗口",
+            "退出",
+            "伏波",
+            if d.take_system_proxy {
+                "代理"
+            } else {
+                "代理（仅本地端口）"
+            },
+            "智能",
+            "全局",
+            "直连",
+        )
     };
-    let status = state.status.borrow().clone();
     state.shell.setup_tray(
         app,
-        icon(&status),
+        icon(status),
         p.tray,
         Some(show),
         Some(quit),
     )?;
     if let Some(tray) = app.tray_by_id("main") {
-        let a = CheckMenuItem::with_id(app, "default", default, true, enabled, None::<&str>)?;
-        let b = CheckMenuItem::with_id(app, "system", system, true, proxy, None::<&str>)?;
+        let proxy_item =
+            CheckMenuItem::with_id(app, "proxy", proxy_label, true, proxy_on, None::<&str>)?;
+        let m_smart = CheckMenuItem::with_id(
+            app,
+            "mode:smart",
+            smart,
+            true,
+            d.mode == Mode::Smart,
+            None::<&str>,
+        )?;
+        let m_global = CheckMenuItem::with_id(
+            app,
+            "mode:global",
+            global,
+            true,
+            d.mode == Mode::Global,
+            None::<&str>,
+        )?;
+        let m_direct = CheckMenuItem::with_id(
+            app,
+            "mode:direct",
+            direct,
+            true,
+            d.mode == Mode::Direct,
+            None::<&str>,
+        )?;
         let menu = MenuBuilder::new(app)
             .text("show", show)
             .separator()
-            .item(&a)
-            .item(&b)
+            .item(&proxy_item)
+            .separator()
+            .item(&m_smart)
+            .item(&m_global)
+            .item(&m_direct)
             .separator()
             .text("quit", quit)
             .build()?;
         tray.set_menu(Some(menu))?;
         tray.set_tooltip(Some(tip))?;
-        let _ = tray.set_icon_with_as_template(Some(icon(&status)), cfg!(target_os = "macos"));
+        let _ = tray.set_icon_with_as_template(Some(icon(status)), cfg!(target_os = "macos"));
     }
     Ok(())
 }
@@ -159,7 +210,8 @@ pub fn tray(app: &AppHandle, p: &Preferences, enabled: bool, proxy: bool) -> tau
 pub fn sync_menu(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<Desk>();
     let d = state.config.borrow().default_channel.clone();
-    tray(app, &state.preferences(), d.enabled, d.take_system_proxy).map_err(|e| e.to_string())
+    let status = state.status.borrow().clone();
+    tray(app, &state.preferences(), &d, &status).map_err(|e| e.to_string())
 }
 
 fn setup(
@@ -263,7 +315,8 @@ fn setup(
         .with_minisign_pubkey(include_str!("../update.key.pub"))
         .expect("valid embedded update public key"),
     });
-    tray(app, &prefs, d.enabled, d.take_system_proxy)?;
+    let initial_status = rx.borrow().clone();
+    tray(app, &prefs, &d, &initial_status)?;
     if lifecycle::show_on_launch(
         std::env::args().any(|a| a == "--autostart"),
         prefs.tray,
@@ -323,9 +376,17 @@ fn setup(
         let _schedule = VoboCore::schedule(&core);
         let mut last = None;
         let mut last_visual = None;
+        let mut last_stopped = Some(rx.borrow().state == RunState::Stopped);
         let mut anim: Option<tauri::async_runtime::JoinHandle<()>> = None;
         while rx.changed().await.is_ok() {
             let status = rx.borrow_and_update().clone();
+            let stopped = status.state == RunState::Stopped;
+            if last_stopped != Some(stopped) {
+                last_stopped = Some(stopped);
+                if let Err(e) = sync_menu(&handle) {
+                    report(&handle, e);
+                }
+            }
             let visual = crate::tray_icon::state(&status);
             let starting = matches!(visual, crate::tray_icon::TrayState::Starting { .. });
             if starting {
@@ -375,11 +436,13 @@ fn report(app: &AppHandle, error: String) {
     }
 }
 fn menu(app: &AppHandle, event: tauri::menu::MenuEvent) {
-    let system = match event.id().as_ref() {
-        "default" => false,
-        "system" => true,
-        _ => return,
-    };
+    let action = event.id().as_ref().to_owned();
+    if !matches!(
+        action.as_str(),
+        "proxy" | "mode:smart" | "mode:global" | "mode:direct"
+    ) {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<Desk>();
@@ -388,14 +451,27 @@ fn menu(app: &AppHandle, event: tauri::menu::MenuEvent) {
             return;
         }
         let mut config = core.config().clone();
-        let d = &mut config.default_channel;
-        if system {
-            d.take_system_proxy = !d.take_system_proxy;
-        } else {
-            d.enabled = !d.enabled;
-        }
-        let start_if_stopped = config.default_channel.enabled
-            || config.residential_channels.iter().any(|r| r.enabled);
+        let start_if_stopped = match action.as_str() {
+            "proxy" => {
+                let proxy_on =
+                    core.status().state != RunState::Stopped && config.default_channel.enabled;
+                config.default_channel.enabled = !proxy_on;
+                config.default_channel.enabled
+            }
+            "mode:smart" => {
+                config.default_channel.mode = Mode::Smart;
+                false
+            }
+            "mode:global" => {
+                config.default_channel.mode = Mode::Global;
+                false
+            }
+            "mode:direct" => {
+                config.default_channel.mode = Mode::Direct;
+                false
+            }
+            _ => return,
+        };
         let result: Result<CoreReply, String> = match core
             .execute(CoreCommand::Apply(Box::new(config)))
             .await
@@ -417,8 +493,8 @@ fn menu(app: &AppHandle, event: tauri::menu::MenuEvent) {
         drop(core);
         if let Err(e) = result {
             report(&app, e.to_string());
-            let _ = sync_menu(&app);
         }
+        let _ = sync_menu(&app);
     });
 }
 pub fn run() {

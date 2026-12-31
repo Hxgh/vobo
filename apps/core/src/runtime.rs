@@ -372,7 +372,9 @@ impl<E: EngineAdapter> VoboCore<E> {
             let _ = self.diagnostics.log("warn", &issue.action);
         }
         self.status.diagnostic = diagnostic;
-        self.status.state = if !self.started {
+        self.status.state = if !self.started
+            || (self.compiler.topology == Topology::MultiProcess && self.units.is_empty())
+        {
             RunState::Stopped
         } else if self.status.diagnostic.is_some() {
             RunState::Degraded
@@ -861,6 +863,8 @@ impl<E: EngineAdapter> VoboCore<E> {
         }
         let old_mode = self.active.config.default_channel.mode.clone();
         let next_mode = next.config.default_channel.mode.clone();
+        let old_fallback = self.active.config.default_channel.fallback_policy;
+        let next_fallback = next.config.default_channel.fallback_policy;
         let has_units = !units.is_empty();
         self.active = next;
         self.units = units;
@@ -869,6 +873,12 @@ impl<E: EngineAdapter> VoboCore<E> {
             let _ = self.diagnostics.log(
                 "info",
                 &format!("Default mode changed: {old_mode:?} -> {next_mode:?}"),
+            );
+        }
+        if old_fallback != next_fallback {
+            let _ = self.diagnostics.log(
+                "info",
+                &format!("Default fallback changed: {old_fallback:?} -> {next_fallback:?}"),
             );
         }
         if !has_units {

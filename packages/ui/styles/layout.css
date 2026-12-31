@@ -889,6 +889,37 @@ body:has(> .signin), .signin-wrap { min-height: 100dvh; display: flex; flex-dire
 }
 .builtin-source-desc { color: var(--ink); }
 
+.fallback-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.fallback-bar-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.fallback-bar-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.fallback-bar-hint {
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+.fallback-seg { flex: none; }
+
 .field, .stack, .editor-group, .block { display: grid; min-width: 0; gap: 8px; }
 .field { gap: 5px; font-size: var(--fs-xs); color: var(--muted); font-weight: 500; }
 .field input, .field select { color: var(--ink); font-size: var(--fs-sm); width: 100%; font-weight: 500; }
