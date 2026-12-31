@@ -313,7 +313,7 @@ export const SHARED_COPY = {
   diag_7: ["本地端口冲突或内核启动失败", "Local port conflict or engine startup failure"],
   fix_7: ["检查端口占用和内核日志。", "Check port availability and engine logs."],
   settings: ["设置", "Settings"],
-  settings_tab_general: ["通用", "General"],
+  settings_tab_general: ["常规", "General"],
   quick_tile: ["快捷开关", "Quick tile"],
   quick_tile_add: ["添加到控制中心", "Add to Quick Settings"],
   quick_tile_added: ["已添加到控制中心", "Added to Quick Settings"],
