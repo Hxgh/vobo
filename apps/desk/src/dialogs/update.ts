@@ -3,9 +3,11 @@ import { button, el } from "@ui/dom.js";
 import { createIconButton } from "@ui/icons.js";
 import {
   bindDialogBackdropClose,
+  createAutoInstallTracker,
   formatBytes,
   formatShortDate,
   formatUpdateProgress,
+  formatUpdateTrustLine,
   formatVersionTransition,
   isActionableUpdateState,
   renderReleaseNotes,
@@ -54,6 +56,7 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
   let state: Update = { status: "idle" };
   let release: Update | undefined;
   let pending = "";
+  const autoInstall = createAutoInstallTracker();
   const installing = () => pending === "install_update" || state.status === "installing";
   const unbind = bindDialogBackdropClose(dialog, () => !installing());
   const close = () => { if (!installing()) dialog.close(); };
@@ -69,6 +72,7 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
       // Progress events can arrive before the command returns its initial snapshot.
       if (before === state || command === "check_update" || command === "install_update") onState(next);
     } catch (e) {
+      if (command === "download_update") autoInstall.disarm();
       error.textContent = String(e);
     } finally {
       pending = "";
@@ -100,9 +104,12 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
     const version = formatVersionTransition(state.current || release?.current || currentVersion(), state.version);
     badge.textContent = version;
     badge.hidden = !version;
-    const meta = [formatShortDate(release?.pub_date), formatBytes(state.size || state.total || release?.size || release?.total)]
-      .filter(Boolean)
-      .join(" · ");
+    const uiLocale = document.documentElement.lang || "en";
+    const meta = [
+      formatShortDate(release?.pub_date),
+      formatBytes(state.size || state.total || release?.size || release?.total),
+      formatUpdateTrustLine({ license: "MIT", minisign: "required", locale: uiLocale }),
+    ].filter(Boolean).join(" · ");
     metaEl.textContent = status === "available" || status === "ready" ? meta : "";
     header.replaceChildren(head);
     if (!installing()) header.append(createIconButton({ icon: "close", title: t("close"), onClick: close }));
@@ -149,14 +156,24 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
     } else if (status === "restart_required") {
       footer.append(button("button primary", t("close"), close));
     } else if (status === "downloading") {
-      action("cancel", "cancel_update", false);
-      action("pause", "pause_update", false);
+      const cancelBtn = button("button", t("cancel"), () => { autoInstall.disarm(); void act("cancel_update"); });
+      const pauseBtn = button("button", t("pause"), () => { autoInstall.disarm(); void act("pause_update"); });
+      cancelBtn.disabled = pauseBtn.disabled = Boolean(pending);
+      footer.append(cancelBtn, pauseBtn);
     } else if (status === "paused") {
-      action("cancel", "cancel_update", false);
+      const cancelBtn = button("button", t("cancel"), () => { autoInstall.disarm(); void act("cancel_update"); });
+      cancelBtn.disabled = Boolean(pending);
+      footer.append(cancelBtn);
       action("resume", "download_update");
     } else if (status === "available") {
       footer.append(button("button", t("update_later"), close));
-      action("download_update", "download_update");
+      const oneClick = button(
+        "button primary",
+        uiLocale.startsWith("zh") ? "立即更新并重启" : "Update & restart",
+        () => { autoInstall.arm(); void act("download_update"); },
+      );
+      oneClick.disabled = Boolean(pending);
+      footer.append(oneClick);
     } else if (status === "error") {
       footer.append(button("button", t("close"), close));
       const retry = state.stage === "install" ? "install_update"
@@ -177,6 +194,9 @@ export function updateDialog(t: Text, currentVersion: () => string, onState: (ne
       if (next.version !== release?.version) release = undefined;
       if (next.status === "available" || next.status === "ready") release = next;
       state = next;
+      if (autoInstall.shouldTriggerInstall(next)) {
+        void act("install_update");
+      }
       if (dialog.open && shouldAutoCloseUpdateModal(next)) {
         dialog.close();
         return;

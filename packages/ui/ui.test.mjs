@@ -72,6 +72,8 @@ test("all bilingual pairs, literal UI keys and seven causes resolve in one langu
   assert.equal(i18n.t("brand"), "伏波");
   off();
   i18n.setLocale("auto");
+  assert.equal(i18n.getMode(), "system");
+  i18n.setLocale("system");
   assert.deepEqual(changes, ["zh-CN"]);
   i18n.destroy();
 });

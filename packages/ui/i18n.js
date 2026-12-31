@@ -422,8 +422,8 @@ export const SHARED_COPY = {
 export function createI18n(storageKey = "vobo_lang", extra = {}) {
   const dict = { ...SHARED_COPY, ...extra };
   const listeners = new Set();
-  const normalize = v => v === "zh-CN" || v === "en" ? v : "auto";
-  let mode = "auto";
+  const normalize = v => v === "zh-CN" || v === "en" ? v : "system";
+  let mode = "system";
   if (globalThis.window) {
     try { mode = normalize(window.localStorage.getItem(storageKey)); } catch {}
   }
@@ -431,7 +431,7 @@ export function createI18n(storageKey = "vobo_lang", extra = {}) {
   function sync() {
     const system = (globalThis.navigator?.languages ?? [globalThis.navigator?.language])
       .find(lang => /^(zh|en)(-|$)/i.test(lang));
-    const next = mode === "auto" ? (/^zh/i.test(system) ? "zh-CN" : "en") : mode;
+    const next = mode === "system" ? (/^zh/i.test(system) ? "zh-CN" : "en") : mode;
     if (locale === next) return;
     locale = next;
     if (globalThis.document) document.documentElement.lang = locale;

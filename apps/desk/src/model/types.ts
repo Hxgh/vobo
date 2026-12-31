@@ -2,7 +2,7 @@ import type { ThemeMode, HeaderStyle } from "../kit/settings";
 import type { UpdateStateLike } from "../kit/panel";
 
 export type Preferences = {
-  language: "auto" | "zh-CN" | "en";
+  language: "system" | "zh-CN" | "en";
   theme: ThemeMode;
   header: HeaderStyle;
   scale: "sm" | "md" | "lg";

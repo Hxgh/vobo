@@ -992,7 +992,7 @@ export function settings(
                 "language",
                 "language",
                 [
-                  ["auto", "lang_auto"],
+                  ["system", "lang_auto"],
                   ["zh-CN", "lang_zh"],
                   ["en", "lang_en"],
                 ],
