@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: Hxgh/tauri-kit
-          ref: f348619d2038006be2e4fee9202f3d11795b6669
+          ref: 9531e3144255137afc35a746c520ee900abbbe41
           path: _tauri-kit
           persist-credentials: false
       - name: Check synced modules, icon and release.config.json
@@ -65,7 +65,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test workspace
@@ -104,7 +103,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -127,7 +125,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -179,7 +176,6 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
