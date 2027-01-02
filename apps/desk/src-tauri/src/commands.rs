@@ -47,7 +47,7 @@ pub async fn save_preferences(
     let old = state.preferences();
     if old.autostart != prefs.autostart {
         let path = std::env::current_exe().map_err(|e| e.to_string())?;
-        if !lifecycle::is_valid_installed_exe(&path) {
+        if prefs.autostart && !lifecycle::is_valid_installed_exe(&path) {
             return Err("Install Vobo before enabling launch at login".into());
         }
         #[cfg(target_os = "macos")]

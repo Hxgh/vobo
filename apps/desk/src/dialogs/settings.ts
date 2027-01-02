@@ -409,7 +409,7 @@ export function settings(
 
       const autostartItem = createSettingsItem({
         title: t("auto_start"),
-        sub: autostartSupported ? t("autostart_desc") : t("autostart_uninstalled"),
+        sub: autostartSupported ? (prefs.tray ? t("autostart_desc") : t("autostart_desc_window")) : t("autostart_uninstalled"),
         control: createSwitchControl({
           checked: prefs.autostart,
           label: t("auto_start"),
